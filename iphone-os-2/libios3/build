@@ -1,0 +1,45 @@
+#!/usr/bin/env python3
+"""Builds libios3.dylib from ios3.m. The finished library is already here, so you only need this if you change it.
+
+    ./iphone-os-2/libios3/build ~/iOSOniPodNano
+
+The folder is github.com/nfzerox/iOSOniPodNano at release 1.0.2, after "./start build" ran in it once. That gives you
+a linker that still knows the first iPhones. You also need Xcode, and "ready/iOS 2.img" from add-games, because the
+library is linked against iPhone OS 2 itself.
+"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parent.parent
+sys.path.insert(0, str(KIT / "tools"))
+import disk_image  # noqa: E402
+
+
+def main():
+    port = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) == 2 else None
+    if not port or not (port / "build" / "dylib1_ios2.o").exists():
+        raise SystemExit(__doc__)
+    image = KIT / "ready" / "iOS 2.img"
+    if not image.exists():
+        raise SystemExit('"ready/iOS 2.img" is missing. Run ./iphone-os-2/add-games first.')
+    with tempfile.TemporaryDirectory() as folder, disk_image.opened(image) as root:
+        frameworks = root / "System/Library/Frameworks"
+        subprocess.run(["xcrun", "clang", "-target", "armv6-apple-ios2.0", "-marm", "-ffixed-r9", "-O2",
+                        "-fno-stack-protector", "-fno-builtin", "-Wno-everything",
+                        "-c", HERE / "ios3.m", "-o", f"{folder}/ios3.o"], check=True)
+        subprocess.run([port / "n31/tools/ld_wrapper.sh", "-arch", "armv6", "-dylib", "-iphoneos_version_min", "2.0",
+                        "-bind_at_load", "-install_name", "/usr/lib/libios3.dylib",
+                        "-compatibility_version", "1.0", "-current_version", "1.0",
+                        port / "build/dylib1_ios2.o", f"{folder}/ios3.o", root / "usr/lib/libobjc.A.dylib",
+                        frameworks / "CoreFoundation.framework/CoreFoundation",
+                        frameworks / "Foundation.framework/Foundation", frameworks / "UIKit.framework/UIKit",
+                        root / "usr/lib/libstdc++.6.dylib", root / "usr/lib/libSystem.B.dylib",
+                        "-o", HERE / "libios3.dylib"], check=True)
+    print("Built", HERE / "libios3.dylib")
+
+
+if __name__ == "__main__":
+    main()

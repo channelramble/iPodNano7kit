@@ -1,0 +1,426 @@
+#!/usr/bin/env python3
+"""Makes an iPhone OS 2 for the iPod with your games in it.
+
+    ./iphone-os-2/add-games ~/Downloads/MyGames
+
+Takes the iPhone OS 2 you got with "./download 2012 ios2", prepares it for games, puts every .ipa file of the
+folder in, and writes "ready/iOS 2.img". Your .ipa files are only read, never changed.
+"""
+import hashlib
+import json
+import os
+import plistlib
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import uuid
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parent
+sys.path.insert(0, str(KIT / "tools"))
+import disk_image  # noqa: E402
+
+LIBRARY = "/usr/lib/libios3.dylib"      # our stand-in for what only iPhone OS 3 has, see libios3/ios3.m
+NEWEST = (2, 2, 1)
+STRETCH = 3                             # the Zoom setting that shows the most of a game
+
+
+class Recipe:
+    """What a game needs besides being copied.
+
+    swap:    a library that iPhone OS 2.2.1 doesn't have or the game can do without. Our own takes its place.
+    symbols: what the game then gets from our library.
+    music:   its music has to be converted.
+    """
+
+    def __init__(self, name, version, swap=None, symbols=(), music=False):
+        self.name, self.version, self.swap, self.symbols, self.music = name, version, swap, set(symbols), music
+
+
+# The ten games from the video, with the version each recipe was made for
+RECIPES = {
+    "com.popcap.PvZ": Recipe("Plants vs. Zombies", "1.8.1", "StoreKit", ["___floatundidf"], music=True),
+    "com.popcap.Peggle": Recipe("Peggle", "1.4", "StoreKit", [
+        "__ZSt16__ostream_insertIcSt11char_traitsIcEERSt13basic_ostreamIT_T0_ES6_PKS3_i",
+        "_glTexImage2D", "_glTexSubImage2D"], music=True),
+    "com.clickgamer.AngryBirds": Recipe("Angry Birds", "2.1.0", "MobileCoreServices", [
+        "_NSURLAuthenticationMethodServerTrust", "___floatundisf", "_OBJC_CLASS_$_SKProduct", "_memset_pattern16"]),
+    "com.chillingo.cuttherope": Recipe("Cut the Rope", "1.7.1", "MobileCoreServices", [
+        "_OBJC_CLASS_$_UIPasteboard", "_OBJC_CLASS_$_UISwipeGestureRecognizer",
+        "_UIImagePickerControllerEditedImage", "___floatundisf", "_OBJC_CLASS_$_SKProduct"]),
+    "com.subatomicstudios.Fieldrunners": Recipe("Fieldrunners", "1.5.3", "MobileCoreServices", [
+        "_OBJC_CLASS_$_NSPredicate", "___floatundisf", "_OBJC_CLASS_$_MKAnnotationView",
+        "_OBJC_METACLASS_$_MKAnnotationView"], music=True),
+    "com.yourcompany.DoodleJump": Recipe("Doodle Jump", "1.29", "CoreTelephony", ["_kSecAttrAccessGroup"]),
+    "se.codify.labyrinth": Recipe("Labyrinth", "1.9.0", "MessageUI"),
+    "com.Halfbrick.Fruit": Recipe("Fruit Ninja", "1.3"),
+    "com.ea.tetris": Recipe("Tetris", "1.2.61", music=True),
+    "com.firemint.flightcontrol": Recipe("Flight Control", "1.2"),
+}
+
+
+class CantUse(Exception):
+    """This game can't go in. The text says why."""
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# iPhone OS 2 itself
+# ---------------------------------------------------------------------------------------------------------------
+
+def rewrite(file, data):
+    """Some of the system's files are write-protected. They stay that way."""
+    mode = file.stat().st_mode & 0o7777
+    file.chmod(0o755)
+    file.write_bytes(data)
+    file.chmod(mode)
+
+
+def change(root, name, old, new):
+    file = root / name
+    data = file.read_bytes()
+    assert len(old) == len(new) and data.count(old) == 1, f"{name} is not the file from release 1.0.2"
+    rewrite(file, data.replace(old, new))
+
+
+def prepare_system(root):
+    # The iPod's kernel has no sandbox, and launchd would stop every App Store game because of that. Without this key
+    # in the list of apps, the Home Screen doesn't ask for a sandbox. Every game still gets its own folder.
+    change(root, "System/Library/PrivateFrameworks/MobileInstallation.framework/MobileInstallation",
+           b"\0SandboxProfile\0", b"\0SandboxProfilX\0")
+
+    # The Home Screen only opens apps with a signature it trusts, and nothing on the iPod can check one.
+    # -[SBApplication applicationSignatureState] now always answers 2, "trusted".
+    board = root / "System/Library/CoreServices/SpringBoard.app/SpringBoard"
+    data, at = bytearray(board.read_bytes()), 0x1D9FC
+    assert data[at:at + 10] == bytes.fromhex("f0b5244b03af7b44041c")
+    data[at:at + 4] = bytes.fromhex("02207047")             # movs r0, #2; bx lr
+    rewrite(board, data)
+
+    # Apple's graphics driver works out the size of the picture from numbers that the iPod's kernel leaves at 0. So the
+    # height was 0, nothing was ever cleared and parts of the picture got lost. Two other numbers have the size as well.
+    nop = 0xE1A00000
+    arm = lambda *code: struct.pack(f"<{len(code)}I", *code)
+    change(root, "System/Library/Frameworks/OpenGLES.framework/OpenGLES",
+           arm(0xE593100C, 0xE5932004, 0xE0020291, 0xE1A0A182, 0xE5932010, 0xE5933008, 0xE58D5010, 0xE0030392, 0xE1A0B203),
+           arm(0xE5932014, nop, nop, 0xE1A0A182, 0xE5933018, nop, 0xE58D5010, nop, 0xE1A0B203))
+
+    # iPhone OS 2 keeps the current thread in processor register r9. Games made for iPhone OS 3 use r9 for themselves
+    # and crashed it. These three files now fetch the thread from the processor each time.
+    for name, patch in json.loads((HERE / "thread-pointer.json").read_text()).items():
+        file = root / name
+        data = bytearray(file.read_bytes())
+        assert hashlib.sha256(data).hexdigest() == patch["before"], f"{name} is not the file from release 1.0.2"
+        for at, new in patch["changes"]:
+            new = bytes.fromhex(new)
+            data[at:at + len(new)] = new
+        assert hashlib.sha256(data).hexdigest() == patch["after"]
+        rewrite(file, data)
+
+    library = root / LIBRARY.lstrip("/")
+    library.write_bytes((HERE / "libios3" / "libios3.dylib").read_bytes())
+    library.chmod(0o755)
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Programs (Mach-O files)
+# ---------------------------------------------------------------------------------------------------------------
+
+LOAD_LIBRARY, LOAD_WEAK, REEXPORT, SYMBOLS, ENCRYPTION = 0xC, 0x80000018, 0x8000001F, 0x2, 0x21
+
+
+def armv6_part(program):
+    """The part for the processor of the first iPhones. Newer code doesn't run in iPhone OS 2."""
+    if program[:4] == b"\xca\xfe\xba\xbe":
+        parts = [struct.unpack_from(">5I", program, 8 + 20 * i) for i in range(struct.unpack_from(">I", program, 4)[0])]
+        for cpu, kind, start, size, _ in parts:
+            if cpu == 12 and kind & 0xFFFFFF in (0, 6):
+                return program[start:start + size]
+    elif program[:4] == b"\xce\xfa\xed\xfe" and struct.unpack_from("<I", program, 8)[0] & 0xFFFFFF in (0, 6):
+        return program
+    raise CantUse("it was built for newer processors only")
+
+
+def commands(program):
+    at = 28
+    for _ in range(struct.unpack_from("<I", program, 16)[0]):
+        kind, size = struct.unpack_from("<II", program, at)
+        yield at, kind, size
+        at += size
+
+
+def libraries(program):
+    found = []
+    for at, kind, size in commands(program):
+        if kind in (LOAD_LIBRARY, LOAD_WEAK, REEXPORT):
+            text = struct.unpack_from("<I", program, at + 8)[0]
+            name = bytes(program[at + text:at + size]).split(b"\0")[0].decode("latin-1")
+            found.append((at, size, name, kind == LOAD_WEAK))
+    return found
+
+
+def symbols(program):
+    """Position in the file, name, "comes from another library", library number, "may be missing"."""
+    at = next((at for at, kind, _ in commands(program) if kind == SYMBOLS), None)
+    if at is None:
+        return
+    table, count, names, _ = struct.unpack_from("<4I", program, at + 8)
+    for i in range(count):
+        where = table + 12 * i
+        name, kind, _, details, _ = struct.unpack_from("<IBBHI", program, where)
+        if kind & 0xE0 or not kind & 1:
+            continue
+        end = program.index(b"\0", names + name)
+        yield where, bytes(program[names + name:end]).decode("latin-1"), kind & 0xE == 0, details >> 8, bool(details & 0x40)
+
+
+def check_encryption(program):
+    for at, kind, _ in commands(program):
+        if kind == ENCRYPTION and struct.unpack_from("<I", program, at + 16)[0]:
+            raise CantUse("it still has App Store encryption")
+        if kind in (0x22, 0x80000022):
+            raise CantUse("it was built for a much newer iOS")
+
+
+def accept_old_libraries(program):
+    """The game was built with newer versions of the system's libraries. Accept the ones of iPhone OS 2.2.1."""
+    program = bytearray(program)
+    for at, kind, _ in commands(program):
+        if kind in (LOAD_LIBRARY, LOAD_WEAK):
+            struct.pack_into("<I", program, at + 20, 0x10000)
+    return program
+
+
+def use_our_library(program, recipe):
+    """Puts our library in the place of one the game doesn't need, and takes the missing things from there."""
+    program = bytearray(program)
+    all_libraries = libraries(program)
+    number = next((i for i, lib in enumerate(all_libraries) if lib[2].endswith("/" + recipe.swap)), None)
+    if number is None:
+        raise CantUse(f"it is not the version this was made for ({recipe.version})")
+    at, size, _, _ = all_libraries[number]
+    assert size - 24 > len(LIBRARY)
+    struct.pack_into("<I", program, at, LOAD_LIBRARY)
+    struct.pack_into("<II", program, at + 16, 0x10000, 0x10000)
+    program[at + 24:at + size] = LIBRARY.encode().ljust(size - 24, b"\0")
+    moved = set()
+    for where, name, from_library, _, _ in list(symbols(program)):
+        if from_library and name in recipe.symbols:
+            details = struct.unpack_from("<H", program, where + 6)[0]
+            struct.pack_into("<H", program, where + 6, details & 0xFF | number + 1 << 8)
+            moved.add(name)
+    if moved != recipe.symbols:
+        raise CantUse(f"it is not the version this was made for ({recipe.version})")
+    return program
+
+
+class System:
+    """What this iPhone OS offers to programs. Only looked up for games without a recipe."""
+
+    def __init__(self, root):
+        self.root, self.names = root, None
+
+    def lacks(self, program):
+        if self.names is None:
+            self.names = set()
+            for folder in ("System/Library/Frameworks", "System/Library/PrivateFrameworks", "usr/lib"):
+                for file in (self.root / folder).rglob("*"):
+                    if file.is_symlink() or not file.is_file() or file.stat().st_size < 4096:
+                        continue
+                    try:
+                        data = armv6_part(file.read_bytes())
+                    except CantUse:
+                        continue
+                    self.names |= {name for _, name, from_library, _, _ in symbols(data) if not from_library}
+        used = libraries(program)
+        missing = [lib[2].split("/")[-1] for lib in used if not lib[3] and not (self.root / lib[2].lstrip("/")).exists()]
+        for _, name, from_library, number, may_be_missing in symbols(program):
+            weak = may_be_missing or 0 < number <= len(used) and used[number - 1][3]
+            if from_library and not weak and name not in self.names:
+                missing.append(name.lstrip("_"))
+        return missing
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Sound and pictures
+# ---------------------------------------------------------------------------------------------------------------
+
+def is_compressed_music(data):
+    """AAC and MP3. iPhone OS 2 plays them with a hardware decoder that it can't use on the iPod."""
+    if data[:4] == b"caff":
+        at = data.find(b"desc")
+        return data[at + 20:at + 24] == b"aac "
+    return (data[4:8] == b"ftyp" and data[8:11] == b"M4A" or data[:3] == b"ID3"
+            or data[:1] == b"\xff" and len(data) > 1 and data[1] & 0xE0 == 0xE0)
+
+
+def to_ima4(data, ending):
+    """The same sound in a format that iPhone OS 2 plays without extra hardware."""
+    with tempfile.TemporaryDirectory() as folder:
+        source, target = f"{folder}/in{ending}", f"{folder}/out.caf"
+        Path(source).write_bytes(data)
+        subprocess.run(["afconvert", "-f", "caff", "-d", "ima4", source, target], check=True, capture_output=True)
+        return Path(target).read_bytes()
+
+
+def fruit_ninja_music(archive, app):
+    """Fruit Ninja keeps both music tracks in one file. Their places and sizes are in a table in another file."""
+    main, music = bytearray(archive.read(app + "fileArcive.bin")), archive.read(app + "MusicArcive.bin")
+    table = 0x275A36
+    entry = struct.unpack_from("<6I", main, table) if len(main) > table + 24 else (0,) * 6
+    size, second = entry[1], entry[4]
+    if (size, entry[2], second, entry[5]) != (0x3424B, 0, 0x165042, 0x3424B) or len(music) != size + second:
+        raise CantUse("it is not the version this was made for (1.3)")
+    a, b = to_ima4(music[:size], ".caf"), to_ima4(music[size:], ".caf")
+    struct.pack_into("<6I", main, table, entry[0], len(a), 0, entry[3], len(b), len(a))
+    return {"fileArcive.bin": bytes(main), "MusicArcive.bin": a + b}
+
+
+# Peggle loads all of its pictures at once, too much for 64 MB. This turns 32-bit pictures into 16-bit ones, with a
+# fine pattern so that soft colours still look soft.
+PATTERN = (0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5)
+FOUR_BITS = [(value * 15 + 127) // 255 for value in range(256)]
+LOW = [bytes(FOUR_BITS[min(255, max(0, value + step - 8))] for value in range(256)) for step in range(16)]
+HIGH = [bytes(value << 4 for value in table) for table in LOW]
+
+
+def both(a, b):
+    return (int.from_bytes(a, "little") | int.from_bytes(b, "little")).to_bytes(len(a), "little")
+
+
+def smaller_picture(data):
+    mark, width, height, kind = struct.unpack_from("<4H", data)
+    if (mark, kind) != (0xA75, 1):
+        return data
+    out = bytearray(width * height * 2)
+    for y in range(height):
+        row = data[8 + y * width * 4:8 + (y + 1) * width * 4]
+        start, end = y * width * 2, (y + 1) * width * 2
+        for x in range(4):
+            step = PATTERN[y % 4 * 4 + x]
+            red, green, blue, alpha = (row[4 * x + part::16] for part in range(4))
+            out[start + 2 * x:end:8] = both(blue.translate(HIGH[step]), alpha.translate(bytes(FOUR_BITS)))
+            out[start + 2 * x + 1:end:8] = both(red.translate(HIGH[step]), green.translate(LOW[step]))
+    return struct.pack("<4H", mark, width, height, 2) + out
+
+
+def labyrinth_floor(program):
+    """Labyrinth paints its floor into a picture without transparency, which the iPod's kernel can't do. Ask for one with."""
+    program = bytearray(program)
+    at = next(struct.unpack_from("<4I", program, at + 24) for at, kind, _ in commands(program)
+              if kind == 1 and program[at + 8:at + 14] == b"__TEXT")
+    place = 0xEAB4 - at[0] + at[2]
+    if struct.unpack_from("<2I", program, place) != (0x1907, 0x1401):
+        raise CantUse("it is not the version this was made for (1.9.0)")
+    struct.pack_into("<I", program, place, 0x1908)
+    return program
+
+
+# ---------------------------------------------------------------------------------------------------------------
+# Adding a game
+# ---------------------------------------------------------------------------------------------------------------
+
+def add(ipa, root, system):
+    try:
+        archive = zipfile.ZipFile(ipa)
+        plist = next(n for n in archive.namelist() if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", n))
+        info = plistlib.loads(archive.read(plist))
+        identifier, executable = info["CFBundleIdentifier"], info["CFBundleExecutable"]
+    except Exception:
+        raise CantUse("it is not an iOS app file")
+    app = plist[:-len("Info.plist")]
+    recipe = RECIPES.get(identifier)
+
+    program = bytearray(armv6_part(archive.read(app + executable)))
+    check_encryption(program)
+    missing = [] if recipe else system.lacks(program)
+    program = accept_old_libraries(program)
+    if identifier == "se.codify.labyrinth":
+        program = labyrinth_floor(program)
+    if recipe and recipe.swap:
+        program = use_our_library(program, recipe)
+    changed = fruit_ninja_music(archive, app) if identifier == "com.Halfbrick.Fruit" else {}
+    changed[executable] = bytes(program)
+
+    wanted = tuple(int(n) for n in re.findall(r"\d+", str(info.get("MinimumOSVersion") or "2.0")))
+    if wanted > NEWEST:
+        info["MinimumOSVersion"] = "2.0"
+    changed["Info.plist"] = plistlib.dumps(info, fmt=plistlib.FMT_BINARY)
+
+    # like the App Store does it: every game in a folder of its own, named with a long number
+    home = root / "private/var/mobile/Applications" / str(uuid.uuid5(uuid.NAMESPACE_DNS, identifier)).upper()
+    for folder in ("Documents", "Library/Preferences", "tmp"):
+        (home / folder).mkdir(parents=True, exist_ok=True)
+    for item in archive.infolist():
+        if not item.filename.startswith(app) or item.is_dir() or "/._" in item.filename or "/SC_Info/" in item.filename:
+            continue
+        name = item.filename[len(app):]
+        if ".." in name.split("/"):
+            raise CantUse("it is not a normal app file")
+        data = changed.get(name) or archive.read(item)
+        ending = os.path.splitext(name)[1].lower()
+        if recipe and recipe.music and ending in (".caf", ".m4a", ".mp3", ".aac") and is_compressed_music(data):
+            data = to_ima4(data, ending)
+        if identifier == "com.popcap.Peggle" and ending == ".tex":
+            data = smaller_picture(data)
+        target = home / app.split("/")[1] / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        target.chmod(0o755 if data[:4] in (b"\xce\xfa\xed\xfe", b"\xca\xfe\xba\xbe") else 0o644)
+
+    title = recipe.name if recipe else info.get("CFBundleDisplayName") or info.get("CFBundleName") or identifier
+    if recipe:
+        print(f"  added    {title}")
+    elif missing:
+        print(f"  added    {title}: not tested, and it will probably close itself. iPhone OS 2 has no "
+              + ", ".join(missing[:4]) + (" and more" if len(missing) > 4 else ""))
+    else:
+        print(f"  added    {title}: not tested, but iPhone OS 2 has everything it asks for")
+    return identifier
+
+
+def main():
+    if len(sys.argv) != 2 or not Path(sys.argv[1]).is_dir():
+        raise SystemExit(__doc__)
+    games = sorted(p for p in Path(sys.argv[1]).iterdir() if p.suffix.lower() == ".ipa" and not p.name.startswith("."))
+    if not games:
+        raise SystemExit(f"There are no .ipa files in {sys.argv[1]}")
+    download = KIT / "downloads" / "iOS_2.zip"
+    if not download.exists():
+        raise SystemExit("iPhone OS 2 is missing. Get it with: ./download ios2")
+
+    ready = KIT / "ready"
+    ready.mkdir(exist_ok=True)
+    image, work = ready / "iOS 2.img", ready / "iOS 2.img.part"
+    print("Unpacking iPhone OS 2")
+    with zipfile.ZipFile(download) as archive, archive.open("iOS 2.img") as source, open(work, "wb") as target:
+        while data := source.read(8 << 20):
+            target.write(data)
+
+    with disk_image.opened(work, write=True) as root:
+        print("Preparing it for games")
+        system = System(root)
+        prepare_system(root)
+        added = []
+        for ipa in games:
+            try:
+                added.append(add(ipa, root, system))
+            except CantUse as reason:
+                print(f"  left out {ipa.stem}: {reason}")
+        # iPhone OS makes a new list of its apps on the next start
+        (root / "private/var/mobile/Library/Caches/com.apple.mobile.installation.plist").unlink(missing_ok=True)
+        zoom = root / "private/var/mobile/Library/Preferences/com.n31.appscaling.plist"
+        settings = plistlib.loads(zoom.read_bytes()) if zoom.exists() else {}
+        settings.update({identifier: STRETCH for identifier in added})
+        zoom.write_bytes(plistlib.dumps(settings, fmt=plistlib.FMT_BINARY))
+        zoom.chmod(0o644)
+    disk_image.finish(work)
+    os.replace(work, image)
+    print(f'\n{len(added)} games are in. Now copy it to the iPod:\n  ./copy-to-ipod "ready/iOS 2.img"')
+
+
+if __name__ == "__main__":
+    main()

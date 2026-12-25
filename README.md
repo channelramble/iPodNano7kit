@@ -131,6 +131,7 @@ and give the script your folder with `.ipa` files:
 - iOS can save about 1 GB before it needs a restart. The script stops before that and tells you to run it again.
 - It uses [ideviceinstaller](https://github.com/libimobiledevice/ideviceinstaller) and gets it through
   [Homebrew](https://brew.sh) the first time.
+- **iPhone OS 2** needs another way, and it's worth it: [ten games on iPhone OS 2](iphone-os-2).
 - Looking for free ones? [Doom and a Game Boy player](https://github.com/HectorZarate/ipod-nano-ios-apps) made for this
   iPod, to build yourself.
 
@@ -191,6 +192,7 @@ The NanoApps project says steps 1 to 5 also work on Windows, by hand: use iTunes
 
 ## More
 
+- [iphone-os-2/](iphone-os-2): put games like Angry Birds and Plants vs. Zombies on iPhone OS 2.
 - [kernel/](kernel): a small repair for the iOS kernel. iPhone OS 1 needs it.
 
 ## What isn't in here
