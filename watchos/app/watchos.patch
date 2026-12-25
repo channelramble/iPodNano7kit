@@ -1,0 +1,891 @@
+--- a/apps/ios/ios.c
++++ b/apps/watchos/watchos.c
+@@ -1,6 +1,14 @@
+ /*
+- * iOS (apps/ios/ios.c) — Untethered Dual-Boot Launcher for iOS on iPod nano 7G.
++ * watchOS (apps/watchos/watchos.c) - starts watchOS images on iPod nano 7G.
+  *
++ * Made from apps/ios/ios.c with watchos.patch. What differs from the iOS app:
++ *   - it lists /iOS/watchOS *.img and nothing else;
++ *   - every image has its own kernel next to it: "watchOS 2.1.img" + "watchOS 2.1.bin";
++ *   - the kernel keeps the command line it came with, only the settings below are added;
++ *   - no Auto Boot, and its settings live in /iOS/watchos.cfg.
++ *
++ * The start code itself (everything after svc #70) is the iOS app's, unchanged.
++ *
+  * ZERO-HEAP takeover architecture (uses 0 bytes of RetailOS OS heap during boot):
+  *   1. Native table-view / drill-in UI discovers installed /iOS/iOS *.img images
+  *      (including >4 GiB multi-part .img/.img.1/.img.2 splits on FAT32 and single
+@@ -24,7 +32,7 @@
+ #include "hb_sysfx.h"
+ #include "lvgl/lvgl.h"
+ #include "n31_apple_logo.h"
+-#include "ios_logos.h"
++#include "watchos_logo.h"
+ #include <stdint.h>
+ #include <stdbool.h>
+ #include <stddef.h>
+@@ -94,8 +102,7 @@
+ #define XBOT_MAGIC          0x544f4258u /* "XBOT" */
+ 
+ #define IOS_DIR             "/iOS"
+-#define AUTOBOOT_PATH       "/iOS/.autoboot"
+-#define SETTINGS_PATH       "/iOS/settings.cfg"
++#define SETTINGS_PATH       "/iOS/watchos.cfg"
+ 
+ /* Boot logo display modes */
+ #define LOGO_MODE_APPLE     0u /* Default non-verbose: authentic iOS Apple logo */
+@@ -369,51 +376,26 @@
+     return 1;
+ }
+ 
+-/* Parse "iOS 4.3.5.img" -> 435, "iOS 6.img" -> 6, "ios435.img" -> 435, "ios10.img" -> 10 */
+-static uint32_t parse_ios_ver(const char *img_name)
++/* "watchOS 2.2.2.img" -> 20202, "watchOS 2.1.img" -> 20100; 0 for any other name. Also the sort key. */
++static uint32_t parse_watchos_ver(const char *name)
+ {
+-    if (!img_name) return 6u;
+-    const char *p = img_name;
+-    /* Skip optional leading directory */
+-    for (const char *q = p; *q; q++)
+-        if (*q == '/') p = q + 1;
+-    /* Skip "iOS " or "ios" prefix */
+-    if ((p[0] == 'i' || p[0] == 'I') && (p[1] == 'o' || p[1] == 'O') && (p[2] == 's' || p[2] == 'S')) {
+-        p += 3;
+-        while (*p == ' ' || *p == '_' || *p == '-') p++;
+-    }
+-    uint32_t maj = 0u, min = 0u, pat = 0u;
+-    int has_maj = 0;
+-    while (*p >= '0' && *p <= '9') {
+-        maj = maj * 10u + (uint32_t)(*p - '0');
+-        has_maj = 1;
+-        p++;
++    static const char want[8] = "watchos";
++    for (uint32_t i = 0; i < 7u; i++) {
++        char c = name[i];
++        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
++        if (c != want[i]) return 0u;
+     }
+-    if (!has_maj) return 6u;
+-    if (*p == '.') {
+-        p++;
+-        while (*p >= '0' && *p <= '9') {
+-            min = min * 10u + (uint32_t)(*p - '0');
+-            p++;
+-        }
+-        if (*p == '.') {
+-            p++;
+-            while (*p >= '0' && *p <= '9') {
+-                pat = pat * 10u + (uint32_t)(*p - '0');
+-                p++;
+-            }
+-        }
+-        if (maj == 4u && min == 3u && pat == 5u) return 435u;
+-        return maj;
++    const char *p = name + 7;
++    while (*p == ' ' || *p == '_' || *p == '-') p++;
++    if (*p < '0' || *p > '9') return 0u;
++    uint32_t v = 0u;
++    for (int part = 0; part < 3; part++) {
++        uint32_t n = 0u;
++        while (*p >= '0' && *p <= '9' && n < 10u) n = n * 10u + (uint32_t)(*p++ - '0');
++        v = v * 100u + n;
++        if (*p == '.' && p[1] >= '0' && p[1] <= '9') p++;
+     }
+-    return maj;
+-}
+-
+-/* Semantic sort key: 1->100, 2->200, 3->300, 4->400, 4.3.5->435, 5->500, ..., 10->1000 */
+-static uint32_t ver_sort_key(uint32_t v)
+-{
+-    if (v == 435u) return 435u;
+-    return v * 100u;
++    return v;
+ }
+ 
+ /* ---- Bare-metal MIPI-DSI LCD push & Apple boot logo renderer (MMU OFF) ---- */
+@@ -2303,52 +2285,76 @@
+     return 0;
+ }
+ 
+-static void patch_xbot_bundle(uint8_t *buf, uint32_t bsize, uint32_t os_ver,
+-                              uint32_t want_rw, uint32_t want_native,
+-                              uint32_t logo_mode, uint32_t light_bezel,
+-                              uint32_t cpu_mhz)
++#define CMDLINE_LEN 256u
++
++static uint32_t cmd_len(const char *cmd)
++{
++    uint32_t n = 0u;
++    while (n < CMDLINE_LEN - 1u && cmd[n]) n++;
++    return n;
++}
++
++/* Remove every "key=value" (in place, bytes only: this runs with the MMU off). */
++static void cmd_drop(char *cmd, const char *key)
++{
++    uint32_t n = cmd_len(cmd), r = 0u, w = 0u;
++    while (r < n) {
++        while (r < n && cmd[r] == ' ') r++;
++        uint32_t e = r, k = 0u;
++        while (e < n && cmd[e] != ' ') e++;
++        while (key[k] && r + k < e && cmd[r + k] == key[k]) k++;
++        int hit = (!key[k] && r + k < e && cmd[r + k] == '=');
++        if (!hit && e > r) {
++            if (w) cmd[w++] = ' ';
++            while (r < e) cmd[w++] = cmd[r++];
++        }
++        r = e;
++    }
++    while (w < CMDLINE_LEN) cmd[w++] = 0;
++}
++
++/* Append " key=value" if it fits; a kernel without it still starts, with its default. */
++static void cmd_add(char *cmd, const char *arg)
+ {
++    uint32_t n = cmd_len(cmd), a = 0u;
++    while (arg[a]) a++;
++    if (n + 1u + a > CMDLINE_LEN - 1u) return;
++    if (n) cmd[n++] = ' ';
++    for (uint32_t i = 0u; i < a; i++) cmd[n++] = arg[i];
++}
++
++/* watchOS kernels carry a tested command line of their own. It sits in boot_args (+56) and, in
++ * bundles made with lock_bundle_cmdline.py, once more in a region that restores it afterwards. */
++static void patch_xbot_bundle(uint8_t *buf, uint32_t bsize, uint32_t want_rw,
++                              uint32_t logo_mode, uint32_t light_bezel, uint32_t cpu_mhz)
++{
+     struct xbot_hdr *xh = (struct xbot_hdr *)(void *)(buf + 0x400u);
+     struct xbot_region *regs = (struct xbot_region *)(void *)(buf + 0x400u + sizeof(*xh));
+     uint32_t n = xh->num_regions;
+     if (n > 32u) return;
+ 
+-    uint32_t ios4_flag = (os_ver == 1u || os_ver == 2u || os_ver == 3u ||
+-                          os_ver == 4u || os_ver == 435u) ? 1u : 0u;
+-    uint32_t need_fips = (os_ver == 6u || os_ver == 7u || os_ver == 8u ||
+-                          os_ver == 9u || os_ver == 10u) ? 1u : 0u;
+-    uint32_t need_565  = (os_ver == 2u || os_ver == 3u || os_ver == 4u ||
+-                          os_ver == 435u || os_ver == 5u || os_ver == 6u ||
+-                          os_ver == 7u) ? 1u : 0u;
+-
+     for (uint32_t i = 0; i < n; i++) {
++        char *cmd = NULL;
+         if (regs[i].dst_pa == xh->bootargs_pa &&
+-            regs[i].src_off + 312u <= bsize && regs[i].copy_len >= 312u) {
+-            char *cmd = (char *)(buf + regs[i].src_off + 56u);
+-            zero_mem(cmd, 256u);
+-            int k = 0;
+-            append_str(cmd, &k, 255, "rd=disk0 serial=3 debug=0x144 ios4=");
+-            append_u32(cmd, &k, 255, ios4_flag);
+-            append_str(cmd, &k, 255, " ios_ver=");
+-            append_u32(cmd, &k, 255, os_ver);
+-            if (need_fips)
+-                append_str(cmd, &k, 255, " fips_mode=0");
+-            if (want_native)
+-                append_str(cmd, &k, 255, " n31_native=1");
+-            if (need_565)
+-                append_str(cmd, &k, 255, " n31_primary_565=1");
+-            append_str(cmd, &k, 255, want_rw ? " n31_nand_rw=1" : " n31_nand_rw=0");
++            regs[i].src_off + 312u <= bsize && regs[i].copy_len >= 312u)
++            cmd = (char *)(buf + regs[i].src_off + 56u);
++        else if (regs[i].dst_pa == xh->bootargs_pa + 56u &&
++                 regs[i].src_off + CMDLINE_LEN <= bsize && regs[i].copy_len == CMDLINE_LEN)
++            cmd = (char *)(buf + regs[i].src_off);
++        if (cmd) {
++            cmd_drop(cmd, "n31_cpu_mhz");
+             if (cpu_mhz == 532u)
+-                append_str(cmd, &k, 255, " n31_cpu_mhz=532");
+-            else if (cpu_mhz == 684u)
+-                append_str(cmd, &k, 255, " n31_cpu_mhz=684");
+-            if (logo_mode == LOGO_MODE_VERBOSE) {
+-                append_str(cmd, &k, 255, " n31_verbose=1");
+-            } else if (logo_mode == LOGO_MODE_KEEP) {
+-                append_str(cmd, &k, 255, " n31_bootlogo=keep");
+-            } else if (light_bezel) {
+-                append_str(cmd, &k, 255, " n31_bootlogo_light=1");
++                cmd_add(cmd, "n31_cpu_mhz=532");
++            else if (cpu_mhz == 684u)
++                cmd_add(cmd, "n31_cpu_mhz=684");
++            if (!want_rw) { /* the kernel's own default is 1 */
++                cmd_drop(cmd, "n31_nand_rw");
++                cmd_add(cmd, "n31_nand_rw=0");
+             }
++            if (logo_mode == LOGO_MODE_VERBOSE)
++                cmd_add(cmd, "n31_verbose=1");
++            else if (light_bezel)
++                cmd_add(cmd, "n31_bootlogo_light=1");
+         }
+         if (regs[i].dst_pa == MANIFEST_PHYS) {
+             regs[i].copy_len = 0u;
+@@ -2455,7 +2461,7 @@
+     *mmio32(PHYS_DWC2 + 0x804u) |= 2u; /* soft-disconnect USB device */
+     __asm__ volatile("dsb sy" ::: "memory");
+ 
+-    uint32_t os_ver = parse_ios_ver(ta->img_name);
++    uint32_t os_ver = 9u; /* only picks the flat Apple logo */
+     stage_mark(ta->logo_mode, 1u, 0x38bdf8u, os_ver, ta->devcolor, ta->light_bezel);
+ 
+     nblog_init();
+@@ -2637,9 +2643,8 @@
+     nblog_commit_dram();
+     stage_mark(ta->logo_mode, 6u, 0xfacc15u, os_ver, ta->devcolor, ta->light_bezel);
+ 
+-    patch_xbot_bundle((uint8_t *)(uintptr_t)stage_pa, ksize, os_ver,
+-                      ta->want_rw, ta->want_native, ta->logo_mode, ta->light_bezel,
+-                      ta->want_cpu_mhz);
++    patch_xbot_bundle((uint8_t *)(uintptr_t)stage_pa, ksize, ta->want_rw,
++                      ta->logo_mode, ta->light_bezel, ta->want_cpu_mhz);
+ 
+     n31_uboot_preinit();
+     nblog_puts("S7 JUMP ");
+@@ -2714,9 +2719,9 @@
+ #define MAX_OS_IMGS 16
+ 
+ typedef struct {
+-    char     filename[48]; /* e.g. "iOS 6.img" or legacy "ios6.img" */
+-    char     label[32];    /* e.g. "iOS 6" or "iOS 4.3.5" */
+-    uint32_t ver;          /* 1..10, 435 */
++    char     filename[48]; /* e.g. "watchOS 2.1.img" */
++    char     label[32];    /* file name without ".img" */
++    uint32_t ver;          /* 2.1 -> 20100 */
+     uint32_t size_mb;      /* total MiB across part 0 + .1/.2 splits */
+     uint8_t  in_ios_dir;   /* 1 = /iOS/, 0 = legacy / */
+ } ios_entry_t;
+@@ -2727,14 +2732,12 @@
+ static char        s_kern_path[64];
+ static uint32_t    s_kern_size;
+ static uint32_t    s_free_sbs;
+-static char        s_autoboot_img[48]; /* filename from /iOS/.autoboot, or "" */
+ 
+-/* Persistent settings (/iOS/settings.cfg) */
++/* Persistent settings (/iOS/watchos.cfg) */
+ static uint8_t     s_pref_rw             = 1u; /* Default ON: persistent NAND writes */
+ static uint8_t     s_pref_native         = 1u;
+ static uint8_t     s_pref_verbose        = 0u; /* Default OFF: authentic Apple boot logo */
+-static uint8_t     s_pref_bypass_disable = 0u; /* Default OFF: bypass skips Auto-Boot once */
+-static uint16_t    s_pref_cpu_mhz        = 342u; /* Default stock 342 MHz; opt-in 532 / 684 */
++static uint16_t    s_pref_cpu_mhz        = 684u; /* what the 2.2.2 kernel uses by itself */
+ 
+ static int         s_boot_stage;
+ static uint32_t    s_boot_logo_override;
+@@ -2763,7 +2766,6 @@
+ static lv_obj_t *s_view_list;
+ static lv_obj_t *s_view_detail;
+ static lv_obj_t *s_view_settings;
+-static lv_obj_t *s_view_autoboot;
+ static lv_obj_t *s_view_oc;
+ 
+ static lv_obj_t *s_det_title;
+@@ -2771,16 +2773,11 @@
+ static lv_obj_t *s_det_name;
+ static lv_obj_t *s_det_meta;
+ static lv_obj_t *s_det_btn_lbl;
+-static lv_obj_t *s_det_auto_lbl;
+-static lv_obj_t *s_det_sw_auto;
+ static lv_obj_t *s_det_status;
+ 
+-static lv_obj_t *s_set_auto_val;
+ static lv_obj_t *s_set_oc_val;
+ static lv_obj_t *s_set_sw_verbose;
+-static lv_obj_t *s_set_sw_bypass;
+ static lv_obj_t *s_set_sw_rw;
+-static lv_obj_t *s_autoboot_scroll;
+ static lv_obj_t *s_oc_scroll;
+ 
+ static uint32_t count_live_free_sbs(void)
+@@ -2824,9 +2821,7 @@
+     s_pref_rw = 1u;
+     s_pref_native = 1u;
+     s_pref_verbose = 0u;
+-    s_pref_bypass_disable = 0u;
+-    s_pref_cpu_mhz = 342u;
+-    s_autoboot_img[0] = '\0';
++    s_pref_cpu_mhz = 684u;
+ 
+     if (hb_fs_exists(SETTINGS_PATH)) {
+         char buf[64];
+@@ -2837,8 +2832,6 @@
+                 s_pref_rw = (buf[i + 2u] != '0') ? 1u : 0u;
+             if (buf[i] == 'v' && buf[i + 1u] == '=')
+                 s_pref_verbose = (buf[i + 2u] != '0') ? 1u : 0u;
+-            if (buf[i] == 'b' && buf[i + 1u] == '=')
+-                s_pref_bypass_disable = (buf[i + 2u] != '0') ? 1u : 0u;
+             if (buf[i] == 'c' && buf[i + 1u] == '=') {
+                 uint32_t v = 0u;
+                 for (uint32_t j = i + 2u; j < n && buf[j] >= '0' && buf[j] <= '9'; j++)
+@@ -2848,12 +2841,6 @@
+             }
+         }
+     }
+-    if (hb_fs_exists(AUTOBOOT_PATH)) {
+-        uint32_t n = hb_fs_read(AUTOBOOT_PATH, s_autoboot_img, sizeof(s_autoboot_img) - 1u);
+-        while (n > 0u && (s_autoboot_img[n - 1u] == '\n' || s_autoboot_img[n - 1u] == '\r' || s_autoboot_img[n - 1u] == ' '))
+-            n--;
+-        s_autoboot_img[n] = '\0';
+-    }
+ }
+ 
+ static void save_settings(void)
+@@ -2866,39 +2853,12 @@
+     append_u32(buf, &k, sizeof(buf), s_pref_rw);
+     append_str(buf, &k, sizeof(buf), "\nv=");
+     append_u32(buf, &k, sizeof(buf), s_pref_verbose);
+-    append_str(buf, &k, sizeof(buf), "\nb=");
+-    append_u32(buf, &k, sizeof(buf), s_pref_bypass_disable);
+     append_str(buf, &k, sizeof(buf), "\nc=");
+     append_u32(buf, &k, sizeof(buf), s_pref_cpu_mhz);
+     append_str(buf, &k, sizeof(buf), "\n");
+     (void)hb_fs_write(SETTINGS_PATH, buf, (uint32_t)k);
+ }
+ 
+-static void set_autoboot_target(const char *img_filename)
+-{
+-    if (!img_filename || !img_filename[0]) {
+-        s_autoboot_img[0] = '\0';
+-        (void)hb_fs_remove(AUTOBOOT_PATH);
+-        return;
+-    }
+-    if (!hb_fs_exists(IOS_DIR))
+-        (void)hb_fs_mkdir(IOS_DIR);
+-    copy_cstr(s_autoboot_img, sizeof(s_autoboot_img), img_filename);
+-    char buf[64];
+-    int k = 0;
+-    append_str(buf, &k, sizeof(buf), img_filename);
+-    append_str(buf, &k, sizeof(buf), "\n");
+-    (void)hb_fs_write(AUTOBOOT_PATH, buf, (uint32_t)k);
+-}
+-
+-static void make_os_label(uint32_t ver, char *out, int cap)
+-{
+-    int k = 0;
+-    append_str(out, &k, cap, (ver >= 1u && ver <= 3u) ? "iPhone OS " : "iOS ");
+-    if (ver == 435u) append_str(out, &k, cap, "4.3.5");
+-    else append_u32(out, &k, cap, ver);
+-}
+-
+ static void build_full_path(char *dst, int cap, int in_ios_dir, const char *name)
+ {
+     int k = 0;
+@@ -2927,14 +2887,11 @@
+     while (hb_fs_dir_next(&d, fn, sizeof(fn), &is_dir) && s_num_imgs < MAX_OS_IMGS) {
+         if (is_dir || fn[0] == '.') continue;
+         if (!ends_with_img(fn)) continue;
+-        /* Must start with "iOS" / "ios" */
+-        if (!((fn[0] == 'i' || fn[0] == 'I') && (fn[1] == 'o' || fn[1] == 'O') && (fn[2] == 's' || fn[2] == 'S')))
+-            continue;
+-        uint32_t ver = parse_ios_ver(fn);
+-        /* Avoid duplicates if legacy root copy exists alongside /iOS/ copy */
++        uint32_t ver = parse_watchos_ver(fn);
++        if (ver == 0u) continue;
+         int dup = 0;
+         for (int i = 0; i < s_num_imgs; i++) {
+-            if (cstr_eq_ci(s_imgs[i].filename, fn) || s_imgs[i].ver == ver) {
++            if (cstr_eq_ci(s_imgs[i].filename, fn)) {
+                 dup = 1;
+                 break;
+             }
+@@ -2945,7 +2902,9 @@
+         copy_cstr(e->filename, sizeof(e->filename), fn);
+         e->ver = ver;
+         e->in_ios_dir = (uint8_t)in_ios_dir;
+-        make_os_label(ver, e->label, sizeof(e->label));
++        copy_cstr(e->label, sizeof(e->label), fn);
++        for (uint32_t z = 0u; z + 4u < sizeof(e->label); z++)
++            if (fn[z] == '.' && fn[z + 4u] == '\0') { e->label[z] = '\0'; break; }
+ 
+         /* Compute total MiB across part 0 + any FAT32 .img.1 / .img.2 continuations */
+         char fp[80];
+@@ -2969,34 +2928,18 @@
+ {
+     s_num_imgs = 0;
+     scan_dir_for_images(IOS_DIR, 1);
+-    scan_dir_for_images("/", 0); /* Backward compatibility for legacy root images */
+ 
+-    /* Sort ascending by semantic iOS version (1, 2, 3, 4, 4.3.5, 5, 6, 7, 8, 9, 10) */
++    /* Oldest first */
+     for (int i = 1; i < s_num_imgs; i++) {
+         ios_entry_t tmp = s_imgs[i];
+         int j = i;
+-        while (j > 0 && ver_sort_key(s_imgs[j - 1].ver) > ver_sort_key(tmp.ver)) {
++        while (j > 0 && s_imgs[j - 1].ver > tmp.ver) {
+             s_imgs[j] = s_imgs[j - 1];
+             j--;
+         }
+         s_imgs[j] = tmp;
+     }
+ 
+-    s_kern_path[0] = '\0';
+-    s_kern_size = 0u;
+-    s_kernel_name[0] = '\0';
+-    s_kern_in_ios_dir = 0u;
+-    if (hb_fs_exists("/iOS/xnu_ios.bin")) {
+-        copy_cstr(s_kern_path, sizeof(s_kern_path), "/iOS/xnu_ios.bin");
+-        copy_cstr(s_kernel_name, sizeof(s_kernel_name), "xnu_ios.bin");
+-        s_kern_size = hb_fs_size(s_kern_path);
+-        s_kern_in_ios_dir = 1u;
+-    } else if (hb_fs_exists("/xnu_ios.bin")) {
+-        copy_cstr(s_kern_path, sizeof(s_kern_path), "/xnu_ios.bin");
+-        copy_cstr(s_kernel_name, sizeof(s_kernel_name), "xnu_ios.bin");
+-        s_kern_size = hb_fs_size(s_kern_path);
+-        s_kern_in_ios_dir = 0u;
+-    }
+     s_free_sbs = count_live_free_sbs();
+ }
+ 
+@@ -3015,9 +2958,24 @@
+     }
+ }
+ 
++/* "/iOS/watchOS 2.1.img" starts with "/iOS/watchOS 2.1.bin". Returns 0 if that file isn't there. */
++static int select_kernel(const ios_entry_t *e)
++{
++    uint32_t n = 0u;
++    copy_cstr(s_kernel_name, sizeof(s_kernel_name), e->filename);
++    while (s_kernel_name[n]) n++;
++    s_kernel_name[n - 3u] = 'b';
++    s_kernel_name[n - 2u] = 'i';
++    s_kernel_name[n - 1u] = 'n';
++    build_full_path(s_kern_path, sizeof(s_kern_path), 1, s_kernel_name);
++    s_kern_in_ios_dir = 1u;
++    s_kern_size = hb_fs_exists(s_kern_path) ? hb_fs_size(s_kern_path) : 0u;
++    return s_kern_size >= 0x10000u;
++}
++
+ static void launch_selected_os(int idx, uint32_t logo_mode, int devcolor)
+ {
+-    if (idx < 0 || idx >= s_num_imgs || !s_kern_path[0] || s_kern_size < 0x10000u)
++    if (idx < 0 || idx >= s_num_imgs || !select_kernel(&s_imgs[idx]))
+         return;
+     const ios_entry_t *e = &s_imgs[idx];
+     uint32_t grant_sbs = (s_free_sbs > RETAIL_RESERVE_SB) ? (s_free_sbs - RETAIL_RESERVE_SB) : 0u;
+@@ -3046,7 +3004,6 @@
+     if (s_view_list)     lv_obj_add_flag(s_view_list, LV_OBJ_FLAG_HIDDEN);
+     if (s_view_detail)   lv_obj_add_flag(s_view_detail, LV_OBJ_FLAG_HIDDEN);
+     if (s_view_settings) lv_obj_add_flag(s_view_settings, LV_OBJ_FLAG_HIDDEN);
+-    if (s_view_autoboot) lv_obj_add_flag(s_view_autoboot, LV_OBJ_FLAG_HIDDEN);
+     if (s_view_oc)       lv_obj_add_flag(s_view_oc, LV_OBJ_FLAG_HIDDEN);
+     if (v) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
+ }
+@@ -3054,7 +3011,6 @@
+ static void refresh_list_view(void);
+ static void refresh_detail_view(void);
+ static void refresh_settings_view(void);
+-static void refresh_autoboot_view(void);
+ static void refresh_oc_view(void);
+ 
+ static void on_back_to_list(lv_event_t *e)
+@@ -3073,14 +3029,6 @@
+     show_view(s_view_settings);
+ }
+ 
+-static void on_open_autoboot(lv_event_t *e)
+-{
+-    (void)e;
+-    if (s_boot_stage != 0) return;
+-    refresh_autoboot_view();
+-    show_view(s_view_autoboot);
+-}
+-
+ static void on_open_oc(lv_event_t *e)
+ {
+     (void)e;
+@@ -3103,12 +3051,8 @@
+ {
+     (void)e;
+     if (s_boot_stage != 0) return;
+-    if (!s_kern_path[0] || s_kern_size < 0x10000u) {
+-        if (s_det_status) {
+-            lv_label_set_text(s_det_status, "Missing /iOS/xnu_ios.bin");
+-            lv_obj_set_style_text_color(s_det_status, lv_color_hex(0xf87171), 0);
+-            lv_obj_clear_flag(s_det_status, LV_OBJ_FLAG_HIDDEN);
+-        }
++    if (s_sel_idx < 0 || s_sel_idx >= s_num_imgs || !select_kernel(&s_imgs[s_sel_idx])) {
++        refresh_detail_view(); /* says which file is missing */
+         return;
+     }
+     if (s_det_status) {
+@@ -3129,24 +3073,6 @@
+     else
+         lv_obj_add_state(sw, LV_STATE_CHECKED);
+     lv_obj_send_event(sw, LV_EVENT_VALUE_CHANGED, NULL);
+-}
+-
+-static void on_detail_autoboot_toggle(lv_event_t *e)
+-{
+-    (void)e;
+-    if (s_sel_idx < 0 || s_sel_idx >= s_num_imgs) return;
+-    bool on = lv_obj_has_state(s_det_sw_auto, LV_STATE_CHECKED);
+-    set_autoboot_target(on ? s_imgs[s_sel_idx].filename : NULL);
+-}
+-
+-static void on_autoboot_select(lv_event_t *e)
+-{
+-    int idx = (int)(intptr_t)lv_event_get_user_data(e);
+-    if (idx < 0)
+-        set_autoboot_target(NULL);
+-    else if (idx < s_num_imgs)
+-        set_autoboot_target(s_imgs[idx].filename);
+-    refresh_autoboot_view();
+ }
+ 
+ static void on_oc_select(lv_event_t *e)
+@@ -3166,19 +3092,15 @@
+     s_pref_native = 1u;
+     if (s_set_sw_verbose)
+         s_pref_verbose = lv_obj_has_state(s_set_sw_verbose, LV_STATE_CHECKED) ? 1u : 0u;
+-    if (s_set_sw_bypass)
+-        s_pref_bypass_disable = lv_obj_has_state(s_set_sw_bypass, LV_STATE_CHECKED) ? 1u : 0u;
+     save_settings();
+ }
+ 
+ static void on_settings_reset(lv_event_t *e)
+ {
+     (void)e;
+-    s_autoboot_img[0] = '\0';
+-    s_pref_cpu_mhz = 342u;
++    s_pref_cpu_mhz = 684u;
+     s_pref_verbose = 0u;
+     s_pref_rw = 1u;
+-    s_pref_bypass_disable = 1u;
+     save_settings();
+     refresh_settings_view();
+     refresh_list_view();
+@@ -3293,13 +3215,13 @@
+         lv_obj_clear_flag(box, LV_OBJ_FLAG_SCROLLABLE);
+ 
+         lv_obj_t *h1 = lv_label_create(box);
+-        lv_label_set_text(h1, "No iOS Images");
++        lv_label_set_text(h1, "No watchOS Images");
+         lv_obj_set_style_text_color(h1, lv_color_hex(0xffffff), 0);
+         lv_obj_set_style_text_font(h1, &lv_font_montserrat_20, 0);
+         lv_obj_align(h1, LV_ALIGN_CENTER, 0, -32);
+ 
+         lv_obj_t *msg = lv_label_create(box);
+-        lv_label_set_text(msg, "To get started, visit\ngithub.com/nfzerox/\niOSOniPodNano");
++        lv_label_set_text(msg, "Copy \"watchOS 2.1.img\" and\n\"watchOS 2.1.bin\" into\nthe iOS folder");
+         lv_obj_set_style_text_color(msg, lv_color_hex(0x8b949e), 0);
+         lv_obj_set_style_text_font(msg, &lv_font_montserrat_14, 0);
+         lv_obj_set_style_text_align(msg, LV_TEXT_ALIGN_CENTER, 0);
+@@ -3308,10 +3230,8 @@
+     }
+ 
+     for (int i = 0; i < s_num_imgs; i++) {
+-        const char *badge = (s_autoboot_img[0] && cstr_eq_ci(s_autoboot_img, s_imgs[i].filename))
+-                          ? "Auto" : NULL;
+-        make_table_row(s_list_scroll, ios_logo_for_ver(s_imgs[i].ver, 0),
+-                       s_imgs[i].label, badge, true, on_os_row_click, (void *)(intptr_t)i);
++        make_table_row(s_list_scroll, &k_watchos_sm_dsc,
++                       s_imgs[i].label, NULL, true, on_os_row_click, (void *)(intptr_t)i);
+     }
+ 
+     /* Section divider + Settings row */
+@@ -3332,8 +3252,6 @@
+ 
+     if (s_det_title)
+         lv_label_set_text(s_det_title, e->label);
+-    if (s_det_logo)
+-        lv_image_set_src(s_det_logo, ios_logo_for_ver(e->ver, 1));
+     if (s_det_name)
+         lv_label_set_text(s_det_name, e->label);
+ 
+@@ -3342,22 +3260,16 @@
+     if (s_det_meta)
+         lv_label_set_text(s_det_meta, meta);
+ 
+-    if (s_det_auto_lbl)
+-        lv_label_set_text(s_det_auto_lbl, "Auto Boot");
+-
+     if (s_det_btn_lbl)
+         lv_label_set_text(s_det_btn_lbl, "Boot");
+-
+-    if (s_det_sw_auto) {
+-        if (s_autoboot_img[0] && cstr_eq_ci(s_autoboot_img, e->filename))
+-            lv_obj_add_state(s_det_sw_auto, LV_STATE_CHECKED);
+-        else
+-            lv_obj_clear_state(s_det_sw_auto, LV_STATE_CHECKED);
+-    }
+ 
+     if (s_det_status) {
+-        if (!s_kern_path[0]) {
+-            lv_label_set_text(s_det_status, "Missing /iOS/xnu_ios.bin");
++        if (!select_kernel(e)) {
++            char msg[80];
++            int mk = 0;
++            append_str(msg, &mk, sizeof(msg), "Missing ");
++            append_str(msg, &mk, sizeof(msg), s_kern_path);
++            lv_label_set_text(s_det_status, msg);
+             lv_obj_set_style_text_color(s_det_status, lv_color_hex(0xf87171), 0);
+             lv_obj_clear_flag(s_det_status, LV_OBJ_FLAG_HIDDEN);
+         } else {
+@@ -3402,15 +3314,6 @@
+ 
+ static void refresh_settings_view(void)
+ {
+-    if (s_set_auto_val) {
+-        if (s_autoboot_img[0]) {
+-            char lbl[40];
+-            make_os_label(parse_ios_ver(s_autoboot_img), lbl, sizeof(lbl));
+-            lv_label_set_text(s_set_auto_val, lbl);
+-        } else {
+-            lv_label_set_text(s_set_auto_val, "Off");
+-        }
+-    }
+     if (s_set_sw_rw) {
+         if (s_pref_rw) lv_obj_add_state(s_set_sw_rw, LV_STATE_CHECKED);
+         else lv_obj_clear_state(s_set_sw_rw, LV_STATE_CHECKED);
+@@ -3429,68 +3332,6 @@
+     }
+ }
+ 
+-static void refresh_autoboot_view(void)
+-{
+-    if (!s_autoboot_scroll) return;
+-    lv_obj_clean(s_autoboot_scroll);
+-    s_set_sw_bypass = NULL;
+-
+-    make_check_row(s_autoboot_scroll, "Off", s_autoboot_img[0] == '\0',
+-                   on_autoboot_select, (void *)(intptr_t)-1);
+-    for (int i = 0; i < s_num_imgs; i++) {
+-        bool sel = (s_autoboot_img[0] && cstr_eq_ci(s_autoboot_img, s_imgs[i].filename));
+-        make_check_row(s_autoboot_scroll, s_imgs[i].label, sel,
+-                       on_autoboot_select, (void *)(intptr_t)i);
+-    }
+-
+-    lv_obj_t *sep = lv_obj_create(s_autoboot_scroll);
+-    lv_obj_set_size(sep, 240, 14);
+-    lv_obj_set_style_bg_color(sep, lv_color_hex(0x090d12), 0);
+-    lv_obj_set_style_border_width(sep, 0, 0);
+-    lv_obj_set_style_radius(sep, 0, 0);
+-    lv_obj_clear_flag(sep, LV_OBJ_FLAG_SCROLLABLE);
+-
+-    lv_obj_t *row = lv_obj_create(s_autoboot_scroll);
+-    lv_obj_set_size(row, 240, 48);
+-    lv_obj_set_style_bg_color(row, lv_color_hex(0x161b22), 0);
+-    lv_obj_set_style_bg_color(row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
+-    lv_obj_set_style_border_width(row, 1, 0);
+-    lv_obj_set_style_border_side(row, LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM, 0);
+-    lv_obj_set_style_border_color(row, lv_color_hex(0x21262d), 0);
+-    lv_obj_set_style_radius(row, 0, 0);
+-    lv_obj_set_style_pad_all(row, 0, 0);
+-    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+-    lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+-
+-    lv_obj_t *lbl = lv_label_create(row);
+-    lv_label_set_text(lbl, "Bypass Disables Auto");
+-    lv_obj_set_style_text_color(lbl, lv_color_hex(0xf0f6fc), 0);
+-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_14, 0);
+-    lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 14, 0);
+-
+-    s_set_sw_bypass = lv_switch_create(row);
+-    lv_obj_set_size(s_set_sw_bypass, 50, 28);
+-    lv_obj_align(s_set_sw_bypass, LV_ALIGN_RIGHT_MID, -14, 0);
+-    lv_obj_clear_flag(s_set_sw_bypass, LV_OBJ_FLAG_CLICKABLE);
+-    if (s_pref_bypass_disable) lv_obj_add_state(s_set_sw_bypass, LV_STATE_CHECKED);
+-    lv_obj_add_event_cb(s_set_sw_bypass, on_settings_toggle, LV_EVENT_VALUE_CHANGED, NULL);
+-    lv_obj_add_event_cb(row, on_switch_row_click, LV_EVENT_CLICKED, s_set_sw_bypass);
+-
+-    lv_obj_t *hint_box = lv_obj_create(s_autoboot_scroll);
+-    lv_obj_set_size(hint_box, 240, 46);
+-    lv_obj_set_style_bg_opa(hint_box, LV_OPA_TRANSP, 0);
+-    lv_obj_set_style_border_width(hint_box, 0, 0);
+-    lv_obj_set_style_pad_all(hint_box, 6, 0);
+-    lv_obj_clear_flag(hint_box, LV_OBJ_FLAG_SCROLLABLE);
+-
+-    lv_obj_t *sh = lv_label_create(hint_box);
+-    lv_label_set_text(sh, "Hold Vol+ at startup to bypass\nAuto Boot and enter iPod");
+-    lv_obj_set_style_text_color(sh, lv_color_hex(0x8b949e), 0);
+-    lv_obj_set_style_text_font(sh, &lv_font_montserrat_14, 0);
+-    lv_obj_set_style_text_align(sh, LV_TEXT_ALIGN_CENTER, 0);
+-    lv_obj_align(sh, LV_ALIGN_CENTER, 0, 0);
+-}
+-
+ static void refresh_oc_view(void)
+ {
+     if (!s_oc_scroll) return;
+@@ -3582,25 +3423,6 @@
+     load_settings();
+     scan_installed_os();
+ 
+-    /* 1. Cohesive Pre-Desktop Auto-Boot (triggered by silver_resident BEFORE RetailOS
+-     *    paints the Home Screen!). Keeps the nano's exact device-color boot background
+-     *    with crisp Apple logo until iOS SpringBoard takes over. */
+-    if (hb_shared && hb_shared->preboot.magic == HB_PREBOOT_MAGIC) {
+-        int devcolor = (int)hb_shared->preboot.devcolor;
+-        uint32_t keep = hb_shared->preboot.keep_logo;
+-        hb_shared->preboot.magic = 0u;
+-        if (s_autoboot_img[0] && s_kern_path[0] && s_kern_size >= 0x10000u) {
+-            for (int i = 0; i < s_num_imgs; i++) {
+-                if (cstr_eq_ci(s_imgs[i].filename, s_autoboot_img)) {
+-                    uint32_t lm = s_pref_verbose ? LOGO_MODE_VERBOSE
+-                                : (keep ? LOGO_MODE_KEEP : LOGO_MODE_APPLE);
+-                    launch_selected_os(i, lm, devcolor);
+-                }
+-            }
+-        }
+-        return; /* Missing image -> fall back gracefully to normal RetailOS Home Screen */
+-    }
+-
+     s_accent_rgb = hb_devcolor_tint();
+     if (s_accent_rgb == 0u) s_accent_rgb = 0x38bdf8u;
+     s_accent_btn_text_rgb = (accent_luma(s_accent_rgb) >= 145u) ? 0x0d1117u : 0xffffffu;
+@@ -3616,7 +3438,7 @@
+ 
+     /* ---- View 1: Main Table View ---- */
+     s_view_list = make_view_container(scr);
+-    make_header(s_view_list, "iOS", NULL, NULL, NULL);
++    make_header(s_view_list, "watchOS", NULL, NULL, NULL);
+ 
+     s_list_scroll = lv_obj_create(s_view_list);
+     lv_obj_set_size(s_list_scroll, 240, 432 - 44);
+@@ -3630,17 +3452,17 @@
+ 
+     /* ---- View 2: OS Detail Drill-In View ---- */
+     s_view_detail = make_view_container(scr);
+-    make_header(s_view_detail, "iOS", LV_SYMBOL_LEFT " iOS", on_back_to_list, &s_det_title);
++    make_header(s_view_detail, "watchOS", LV_SYMBOL_LEFT " Back", on_back_to_list, &s_det_title);
+ 
+-    /* Hero section with official iOS release logo */
++    /* Hero section */
+     s_det_logo = lv_image_create(s_view_detail);
+-    lv_image_set_src(s_det_logo, ios_logo_for_ver(6u, 1));
++    lv_image_set_src(s_det_logo, &k_watchos_lg_dsc);
+     lv_obj_set_style_radius(s_det_logo, 16, 0);
+     lv_obj_set_style_clip_corner(s_det_logo, true, 0);
+     lv_obj_align(s_det_logo, LV_ALIGN_TOP_MID, 0, 62);
+ 
+     s_det_name = lv_label_create(s_view_detail);
+-    lv_label_set_text(s_det_name, "iOS");
++    lv_label_set_text(s_det_name, "watchOS");
+     lv_obj_set_style_text_color(s_det_name, lv_color_hex(0xffffff), 0);
+     lv_obj_set_style_text_font(s_det_name, &lv_font_montserrat_20, 0);
+     lv_obj_align(s_det_name, LV_ALIGN_TOP_MID, 0, 146);
+@@ -3651,15 +3473,12 @@
+     lv_obj_set_style_text_font(s_det_meta, &lv_font_montserrat_14, 0);
+     lv_obj_align(s_det_meta, LV_ALIGN_TOP_MID, 0, 172);
+ 
+-    s_det_sw_auto = make_switch_row(s_view_detail, 206, "Auto Boot",
+-                                    on_detail_autoboot_toggle, &s_det_auto_lbl);
+-
+     lv_obj_t *hint = lv_label_create(s_view_detail);
+-    lv_label_set_text(hint, "Hold Vol+ at startup\nto enter iPod");
++    lv_label_set_text(hint, "Home: crown press\nVolume: turn the crown\nPlay/Pause: back\nPower: sleep");
+     lv_obj_set_style_text_color(hint, lv_color_hex(0x8b949e), 0);
+     lv_obj_set_style_text_font(hint, &lv_font_montserrat_14, 0);
+     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
+-    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 266);
++    lv_obj_align(hint, LV_ALIGN_TOP_MID, 0, 218);
+ 
+     s_det_status = lv_label_create(s_view_detail);
+     lv_label_set_text(s_det_status, "");
+@@ -3684,43 +3503,11 @@
+ 
+     /* ---- View 3: Boot Settings Drill-In View ---- */
+     s_view_settings = make_view_container(scr);
+-    make_header(s_view_settings, "Boot Settings", LV_SYMBOL_LEFT " iOS", on_back_to_list, NULL);
+-
+-    lv_obj_t *auto_row = lv_obj_create(s_view_settings);
+-    lv_obj_set_size(auto_row, 240, 56);
+-    lv_obj_align(auto_row, LV_ALIGN_TOP_MID, 0, 56);
+-    lv_obj_set_style_bg_color(auto_row, lv_color_hex(0x161b22), 0);
+-    lv_obj_set_style_bg_color(auto_row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
+-    lv_obj_set_style_border_width(auto_row, 1, 0);
+-    lv_obj_set_style_border_side(auto_row, LV_BORDER_SIDE_TOP | LV_BORDER_SIDE_BOTTOM, 0);
+-    lv_obj_set_style_border_color(auto_row, lv_color_hex(0x21262d), 0);
+-    lv_obj_set_style_radius(auto_row, 0, 0);
+-    lv_obj_set_style_pad_all(auto_row, 0, 0);
+-    lv_obj_clear_flag(auto_row, LV_OBJ_FLAG_SCROLLABLE);
+-    lv_obj_add_flag(auto_row, LV_OBJ_FLAG_CLICKABLE);
+-    lv_obj_add_event_cb(auto_row, on_open_autoboot, LV_EVENT_CLICKED, NULL);
+-
+-    lv_obj_t *al1 = lv_label_create(auto_row);
+-    lv_label_set_text(al1, "Auto Boot");
+-    lv_obj_set_style_text_color(al1, lv_color_hex(0xf0f6fc), 0);
+-    lv_obj_set_style_text_font(al1, &lv_font_montserrat_14, 0);
+-    lv_obj_align(al1, LV_ALIGN_LEFT_MID, 14, -10);
++    make_header(s_view_settings, "Boot Settings", LV_SYMBOL_LEFT " Back", on_back_to_list, NULL);
+ 
+-    s_set_auto_val = lv_label_create(auto_row);
+-    lv_label_set_text(s_set_auto_val, "Off");
+-    lv_obj_set_style_text_color(s_set_auto_val, lv_color_hex(s_accent_text_rgb), 0);
+-    lv_obj_set_style_text_font(s_set_auto_val, &lv_font_montserrat_14, 0);
+-    lv_obj_align(s_set_auto_val, LV_ALIGN_LEFT_MID, 14, 10);
+-
+-    lv_obj_t *ach = lv_label_create(auto_row);
+-    lv_label_set_text(ach, LV_SYMBOL_RIGHT);
+-    lv_obj_set_style_text_color(ach, lv_color_hex(0x6e7681), 0);
+-    lv_obj_set_style_text_font(ach, &lv_font_montserrat_14, 0);
+-    lv_obj_align(ach, LV_ALIGN_RIGHT_MID, -14, 0);
+-
+     lv_obj_t *oc_row = lv_obj_create(s_view_settings);
+     lv_obj_set_size(oc_row, 240, 56);
+-    lv_obj_align(oc_row, LV_ALIGN_TOP_MID, 0, 122);
++    lv_obj_align(oc_row, LV_ALIGN_TOP_MID, 0, 56);
+     lv_obj_set_style_bg_color(oc_row, lv_color_hex(0x161b22), 0);
+     lv_obj_set_style_bg_color(oc_row, lv_color_hex(0x1f2937), LV_STATE_PRESSED);
+     lv_obj_set_style_border_width(oc_row, 1, 0);
+@@ -3750,8 +3537,8 @@
+     lv_obj_set_style_text_font(och, &lv_font_montserrat_14, 0);
+     lv_obj_align(och, LV_ALIGN_RIGHT_MID, -14, 0);
+ 
+-    s_set_sw_verbose = make_switch_row(s_view_settings, 188, "Verbose Boot", on_settings_toggle, NULL);
+-    s_set_sw_rw      = make_switch_row(s_view_settings, 246, "Persistent Storage", on_settings_toggle, NULL);
++    s_set_sw_verbose = make_switch_row(s_view_settings, 122, "Verbose Boot", on_settings_toggle, NULL);
++    s_set_sw_rw      = make_switch_row(s_view_settings, 180, "Persistent Storage", on_settings_toggle, NULL);
+ 
+     lv_obj_t *reset_btn = lv_button_create(s_view_settings);
+     lv_obj_set_size(reset_btn, 212, 44);
+@@ -3770,21 +3557,7 @@
+     lv_obj_set_style_text_font(rlbl, &lv_font_montserrat_16, 0);
+     lv_obj_center(rlbl);
+ 
+-    /* ---- View 4: Auto Boot Drill-In View ---- */
+-    s_view_autoboot = make_view_container(scr);
+-    make_header(s_view_autoboot, "Auto Boot", LV_SYMBOL_LEFT " Back", on_open_settings, NULL);
+-
+-    s_autoboot_scroll = lv_obj_create(s_view_autoboot);
+-    lv_obj_set_size(s_autoboot_scroll, 240, 432 - 44);
+-    lv_obj_align(s_autoboot_scroll, LV_ALIGN_BOTTOM_MID, 0, 0);
+-    lv_obj_set_style_bg_opa(s_autoboot_scroll, LV_OPA_TRANSP, 0);
+-    lv_obj_set_style_border_width(s_autoboot_scroll, 0, 0);
+-    lv_obj_set_style_pad_all(s_autoboot_scroll, 0, 0);
+-    lv_obj_set_style_pad_row(s_autoboot_scroll, 0, 0);
+-    lv_obj_set_flex_flow(s_autoboot_scroll, LV_FLEX_FLOW_COLUMN);
+-    lv_obj_set_scroll_dir(s_autoboot_scroll, LV_DIR_VER);
+-
+-    /* ---- View 5: CPU Overclock Drill-In View ---- */
++    /* ---- View 4: CPU Overclock Drill-In View ---- */
+     s_view_oc = make_view_container(scr);
+     make_header(s_view_oc, "CPU Overclock", LV_SYMBOL_LEFT " Back", on_open_settings, NULL);
+ 
+@@ -3801,31 +3574,5 @@
+     refresh_list_view();
+     show_view(s_view_list);
+ 
+-    /* Optional one-shot auto-boot trigger (/Apps/.nanoboot_autostart) for automated
+-     * host test cycles: deleted immediately before boot so a reboot can never loop. */
+-    if (s_num_imgs > 0 && s_kern_path[0] && s_kern_size >= 0x10000u &&
+-        hb_fs_exists("/Apps/.nanoboot_autostart")) {
+-        char req[48];
+-        uint32_t n = hb_fs_read("/Apps/.nanoboot_autostart", req, sizeof(req) - 1u);
+-        (void)hb_fs_remove("/Apps/.nanoboot_autostart");
+-        while (n > 0u && (req[n - 1u] == '\n' || req[n - 1u] == '\r' || req[n - 1u] == ' '))
+-            n--;
+-        req[n] = '\0';
+-        s_sel_idx = 0;
+-        if (n > 0u) {
+-            uint32_t req_ver = parse_ios_ver(req);
+-            for (int i = 0; i < s_num_imgs; i++) {
+-                if (cstr_eq_ci(s_imgs[i].filename, req) || s_imgs[i].ver == req_ver) {
+-                    s_sel_idx = i;
+-                    break;
+-                }
+-            }
+-        }
+-        refresh_detail_view();
+-        show_view(s_view_detail);
+-        s_boot_logo_override = s_pref_verbose ? LOGO_MODE_VERBOSE : LOGO_MODE_APPLE;
+-        s_boot_stage = 1;
+-    }
+-
+     hb_lv_set_frame_cb(on_frame);
+ }

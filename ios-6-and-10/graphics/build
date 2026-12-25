@@ -1,0 +1,35 @@
+#!/usr/bin/env python3
+"""Builds the graphics library MBXGL. The finished library is already here, so you only need this if you change it.
+
+    ./ios-6-and-10/graphics/build ~/iOSOniPodNano
+
+The folder is github.com/nfzerox/iOSOniPodNano at release 1.0.2, after "./start build" ran in it once. That gives you
+a linker that still knows the first iPhones. The source is the project's own n31/tools/n31_gles2_mbx.c with
+graphics.patch on top.
+"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    port = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) == 2 else None
+    if not port or not (port / "build" / "dylib1_ios2.o").exists():
+        raise SystemExit(__doc__)
+    n31 = port / "n31"
+    with tempfile.TemporaryDirectory() as folder:
+        source, compiled = f"{folder}/n31_gles2_mbx.c", f"{folder}/n31_gles2_mbx.o"
+        subprocess.run(["patch", "-s", "-o", source, n31 / "tools/n31_gles2_mbx.c", HERE / "graphics.patch"], check=True)
+        subprocess.run(["xcrun", "clang", "-target", "armv6-apple-ios4.0", "-O2", "-fno-stack-protector",
+                        "-fno-builtin-printf", f"-I{n31 / 'tools'}", "-c", source, "-o", compiled], check=True)
+        subprocess.run([n31 / "tools/ld_wrapper.sh", "-arch", "armv6", "-dylib", "-iphoneos_version_min", "4.0",
+                        "-install_name", "/System/Library/Frameworks/OpenGLES.framework/MBXGLEngine.bundle/MBXGL",
+                        compiled, n31 / "sdk/armv6/libSystem.B.dylib", "-o", HERE / "MBXGL"], check=True)
+    print("Built", HERE / "MBXGL")
+
+
+if __name__ == "__main__":
+    main()

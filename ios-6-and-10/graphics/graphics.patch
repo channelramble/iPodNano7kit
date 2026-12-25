@@ -1,0 +1,573 @@
+--- a/n31/tools/n31_gles2_mbx.c
++++ b/n31/tools/n31_gles2_mbx.c
+@@ -243,6 +243,9 @@
+     ULOC_WEIGHT0       = 17,
+     ULOC_WEIGHT1       = 18,
+     ULOC_UNKNOWN       = 19,
++    ULOC_GAME_MAT1     = 20,
++    ULOC_GAME_COLOR    = 21,
++    ULOC_GAME_VIEW     = 22,
+ };
+ 
+ /* Blur kernel layouts used by iOS 7/8/9/10 QuartzCore & CoreImage */
+@@ -282,9 +285,22 @@
+ #define MAX_PROGRAMS 64
+ #define MAX_ATTRIBS  8
+ 
++/* Games' own GLES 2 shaders: what the game calls the things a simple 2D shader needs (see gs_parse). */
++#define GAME_NAME 32
+ typedef struct {
++    uint8_t on;                       /* 1 = a game's vertex shader, 0 = one of Apple's */
++    uint8_t col_size;                 /* components of the colour attribute; 1 = alpha only */
++    uint8_t uses_tex, uses_col;
++    float clip_x, clip_y;             /* "gl_Position.x -= 1.0" after the matrix */
++    char pos[GAME_NAME], col[GAME_NAME], tc0[GAME_NAME], tc1[GAME_NAME];
++    char mat0[GAME_NAME], mat1[GAME_NAME], view[GAME_NAME];
++    char tex0[GAME_NAME], tex1[GAME_NAME], ucol[GAME_NAME];
++} N31GameShader;
++
++typedef struct {
+     int used;
+     uint32_t type; /* GL_VERTEX_SHADER or GL_FRAGMENT_SHADER */
++    N31GameShader g;
+     int frag_mode;
+     uint8_t blur_kind;
+     uint8_t s0_mod;
+@@ -320,6 +336,12 @@
+     uint8_t has_vmat;
+     uint8_t has_tm0;
+     uint8_t has_tm1;
++    uint8_t game;                     /* 1 = uses a game's own shaders */
++    uint8_t has_ucol;
++    N31GameShader gv, gf;             /* from the vertex / the fragment shader */
++    float gm[2][16];
++    float ucol[4];
++    char bind_name[MAX_ATTRIBS][GAME_NAME];
+ } N31Program;
+ 
+ typedef struct {
+@@ -480,6 +502,9 @@
+     float    cached_proj[16];
+     float    cached_col4[4];
+     float    cached_tm0[4];       /* a*sx, b*sy, c*sx, d*sy */
++    uint8_t *gs_col;              /* per-vertex alpha of a game, widened to RGBA */
++    size_t   gs_col_cap;
++    int      gs_col_ok;
+     N31Attrib attribs[MAX_ATTRIBS];
+     struct {
+         uint32_t id;
+@@ -814,6 +839,210 @@
+ 
+ static void gli_klog(const char *msg);
+ 
++/* ---- Games' own GLES 2 shaders ----
++ * Everything above only knows the names QuartzCore and CoreImage use (vertex_position, texture0 ...). A game with
++ * its own shaders got -1 for every attribute and drew nothing. Most 2D games draw with a matrix, one texture and a
++ * colour, under their own names: find those names in the source and use the same fixed-function path. */
++static int gs_id(char c) {
++    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
++}
++static const char *gs_word(const char *s, const char *end, const char *w) { /* w as a whole identifier */
++    size_t n = strlen(w);
++    if (!s || !n) return NULL;
++    for (const char *p = s; (p = strstr(p, w)) != NULL; p += n) {
++        if (end && p + n > end) return NULL;
++        if ((p == s || !gs_id(p[-1])) && !gs_id(p[n])) return p;
++    }
++    return NULL;
++}
++static int gs_has(const char *name, const char *part) { /* part in lower case letters */
++    for (; *name; name++) {
++        const char *a = name, *b = part;
++        while (*a && *b && (*a | 32) == *b) { a++; b++; }
++        if (!*b) return 1;
++    }
++    return 0;
++}
++static int gs_is_col(const char *n) { return gs_has(n, "col") || gs_has(n, "alpha") || gs_has(n, "tint"); }
++static int gs_is_tex(const char *n) { return gs_has(n, "uv") || gs_has(n, "coord") || (gs_has(n, "tex") && !gs_has(n, "vertex")); }
++static const char *gs_skip(const char *p) {
++    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
++    return p;
++}
++static float gs_num(const char *p) {
++    float v = 0.0f, f = 0.1f;
++    while (*p >= '0' && *p <= '9') v = v * 10.0f + (float)(*p++ - '0');
++    if (*p == '.') for (p++; *p >= '0' && *p <= '9'; p++, f *= 0.1f) v += f * (float)(*p - '0');
++    return v;
++}
++static void gs_strip_comments(char *s) {
++    char *o = s;
++    while (*s) {
++        if (s[0] == '/' && s[1] == '/') { while (*s && *s != '\n') s++; }
++        else if (s[0] == '/' && s[1] == '*') { s += 2; while (*s && !(s[0] == '*' && s[1] == '/')) s++; if (*s) s += 2; }
++        else *o++ = *s++;
++    }
++    *o = '\0';
++}
++/* the next "kind [precision] type name" at or after *pp */
++static int gs_decl(const char **pp, const char *kind, char *type, char *name) {
++    const char *p = gs_word(*pp, NULL, kind);
++    if (!p) return 0;
++    p += strlen(kind);
++    type[0] = name[0] = '\0';
++    for (;;) {
++        char w[GAME_NAME];
++        int n = 0;
++        p = gs_skip(p);
++        while (gs_id(*p)) { if (n < GAME_NAME - 1) w[n++] = *p; p++; }
++        w[n] = '\0';
++        if (!n) break;
++        if (!strcmp(w, "lowp") || !strcmp(w, "mediump") || !strcmp(w, "highp")) continue;
++        if (!type[0]) { memcpy(type, w, (size_t)n + 1); continue; }
++        memcpy(name, w, (size_t)n + 1);
++        break;
++    }
++    *pp = p;
++    return 1;
++}
++#define GS_SET(dst, name) do { if (!(dst)[0]) memcpy((dst), (name), GAME_NAME); } while (0)
++static void gs_parse(N31GameShader *g, const char *src, int vertex) {
++    char type[GAME_NAME], name[GAME_NAME], first[GAME_NAME], m1st[GAME_NAME];
++    const char *p, *gp = gs_word(src, NULL, "gl_Position"), *ge = gp ? strchr(gp, ';') : NULL, *at0 = NULL;
++    memset(g, 0, sizeof(*g));
++    memset(first, 0, sizeof(first)); memset(m1st, 0, sizeof(m1st)); memset(name, 0, sizeof(name));
++    if (gs_word(src, NULL, "vertex_position") || gs_word(src, NULL, "vertex_matrix")) return; /* Apple's */
++    g->on = 1;
++    for (p = src; gs_decl(&p, "attribute", type, name); ) {
++        int n = !strcmp(type, "float") ? 1 : (!strncmp(type, "vec", 3) ? type[3] - '0' : 0);
++        if (!name[0] || n < 1 || n > 4) continue;
++        if (gs_is_col(name)) { if (!g->col[0]) g->col_size = (uint8_t)n; GS_SET(g->col, name); }
++        else if (gs_is_tex(name)) { if (n < 2) continue; if (!g->tc0[0]) GS_SET(g->tc0, name); else GS_SET(g->tc1, name); }
++        else if (n >= 2) { GS_SET(first, name); if (gs_has(name, "pos") || gs_has(name, "vert")) GS_SET(g->pos, name); }
++    }
++    GS_SET(g->pos, first);
++    for (p = src; gs_decl(&p, "uniform", type, name); ) {
++        if (!name[0]) continue;
++        if (!strcmp(type, "mat4")) {
++            const char *at = (gp && ge) ? gs_word(gp, ge, name) : NULL;
++            GS_SET(m1st, name);
++            if (!at || !strcmp(name, g->mat0) || !strcmp(name, g->mat1)) continue;
++            if (!g->mat0[0]) { memcpy(g->mat0, name, GAME_NAME); at0 = at; }
++            else if (!g->mat1[0]) {
++                if (at < at0) { memcpy(g->mat1, g->mat0, GAME_NAME); memcpy(g->mat0, name, GAME_NAME); }
++                else memcpy(g->mat1, name, GAME_NAME);
++            }
++        } else if (!strcmp(type, "sampler2D")) {
++            if (!g->tex0[0]) GS_SET(g->tex0, name); else if (strcmp(g->tex0, name)) GS_SET(g->tex1, name);
++        } else if (!strcmp(type, "vec4")) {
++            if (gs_is_col(name)) GS_SET(g->ucol, name);
++            else if (vertex && gs_has(name, "view")) GS_SET(g->view, name); /* xy = scale, zw = move */
++        }
++    }
++    GS_SET(g->mat0, m1st);
++    g->uses_tex = (g->tex0[0] && gs_word(src, NULL, "texture2D")) ? 1 : 0;
++    for (p = src; gs_decl(&p, "varying", type, name); )
++        if (gs_is_col(name)) g->uses_col = 1;
++    for (p = gp; p && (p = strstr(p, "gl_Position.")) != NULL; p += 12) { /* gl_Position.x -= 1.0; */
++        const char *r;
++        float sign;
++        if (gs_id(p[13])) continue;
++        r = gs_skip(p + 13);
++        sign = (*r == '+') ? 1.0f : (*r == '-') ? -1.0f : 0.0f;
++        if (sign == 0.0f || r[1] != '=') continue;
++        r = gs_skip(r + 2);
++        if (!((*r >= '0' && *r <= '9') || *r == '.')) continue;
++        if (p[12] == 'x') g->clip_x += sign * gs_num(r);
++        else if (p[12] == 'y') g->clip_y += sign * gs_num(r);
++    }
++}
++static void gs_set_matrix(N31Program *p) {
++    float *o = p->vertex_matrix;
++    if (p->gv.mat1[0]) {
++        for (int c = 0; c < 4; c++)
++            for (int r = 0; r < 4; r++) {
++                float v = 0.0f;
++                for (int k = 0; k < 4; k++) v += p->gm[0][k * 4 + r] * p->gm[1][c * 4 + k];
++                o[c * 4 + r] = v;
++            }
++    } else {
++        memcpy(o, p->gm[0], 64);
++    }
++    for (int c = 0; c < 4; c++) {
++        o[c * 4 + 0] += p->gv.clip_x * o[c * 4 + 3];
++        o[c * 4 + 1] += p->gv.clip_y * o[c * 4 + 3];
++    }
++    p->has_vmat = 1;
++}
++static void gs_link(N31Program *p) {
++    int8_t idx[4] = { -1, -1, -1, -1 };
++    const char *role[4];
++    uint32_t taken = 0;
++    int col, ucol;
++    p->game = p->gv.on;
++    if (!p->game) return;
++    col = p->gv.col[0] && p->gf.uses_col;
++    ucol = p->gf.ucol[0] || p->gv.ucol[0];
++    p->has_t0 = p->gf.uses_tex;
++    p->has_t1 = 0;
++    p->s0_mod = SMOD_NORMAL;
++    p->blur_kind = BLUR_NONE;
++    p->frag_mode = !p->has_t0 ? FRAG_COLOR : ((col || ucol) ? FRAG_COLOR_MUL_S0 : FRAG_S0);
++    role[0] = p->gv.pos; role[1] = col ? p->gv.col : ""; role[2] = p->gv.tc0; role[3] = p->gv.tc1;
++    for (int r = 0; r < 4; r++) /* places the game asked for */
++        for (int i = 0; i < MAX_ATTRIBS && role[r][0]; i++)
++            if (!strcmp(p->bind_name[i], role[r])) { idx[r] = (int8_t)i; taken |= 1u << i; }
++    for (int r = 0; r < 4; r++)
++        for (int i = 0; i < MAX_ATTRIBS && role[r][0] && idx[r] < 0; i++)
++            if (!(taken & (1u << i))) { idx[r] = (int8_t)i; taken |= 1u << i; }
++    p->attr_pos = idx[0]; p->attr_col = idx[1]; p->attr_tc0 = idx[2]; p->attr_tc1 = idx[3]; p->attr_tc2 = -1;
++    for (int m = 0; m < 2; m++) {
++        memset(p->gm[m], 0, 64);
++        p->gm[m][0] = p->gm[m][5] = p->gm[m][10] = p->gm[m][15] = 1.0f;
++    }
++    gs_set_matrix(p);
++    {
++        static int logs = 0;
++        if (logs++ < 12) {
++            char msg[320];
++            snprintf(msg, sizeof(msg), "N31GLES2: game shader pos=%s(%d) col=%s(%d,%u) tc=%s(%d) mat=%s %s view=%s tex=%s ucol=%s%s mode=%d clip=%d,%d\n",
++                     p->gv.pos, p->attr_pos, p->gv.col, p->attr_col, p->gv.col_size, p->gv.tc0, p->attr_tc0, p->gv.mat0, p->gv.mat1,
++                     p->gv.view, p->gf.tex0, p->gf.ucol, p->gv.ucol, p->frag_mode, (int)(p->gv.clip_x * 100.0f), (int)(p->gv.clip_y * 100.0f));
++            gli_klog(msg);
++        }
++    }
++}
++/* A colour attribute that is only one float (alpha): widen it to RGBA for the fixed-function pipeline. */
++static void gs_widen_alpha(N31GL2Ctx *st, N31Program *p, int first, int count, int elems, uint32_t type, const void *indices) {
++    N31Attrib *a;
++    int n = first + count, step;
++    st->gs_col_ok = 0;
++    if (!p || !p->game || p->attr_col < 0) return;
++    a = &ctx_attribs(st)[p->attr_col];
++    if (!a->enabled || a->size != 1 || a->type != 0x1406u /* GL_FLOAT */ || a->vbo || !a->ptr) return;
++    if (elems) {
++        if (st->elem_buf || !indices) return;
++        n = 0;
++        if (type == 0x1403u) { for (int i = 0; i < count; i++) if (((const uint16_t *)indices)[i] >= n) n = ((const uint16_t *)indices)[i] + 1; }
++        else if (type == 0x1401u) { for (int i = 0; i < count; i++) if (((const uint8_t *)indices)[i] >= n) n = ((const uint8_t *)indices)[i] + 1; }
++        else return;
++    }
++    if (n <= 0 || n > 65536) return;
++    if ((size_t)n * 4 > st->gs_col_cap) {
++        uint8_t *b = realloc(st->gs_col, (size_t)n * 4);
++        if (!b) return;
++        st->gs_col = b;
++        st->gs_col_cap = (size_t)n * 4;
++    }
++    step = a->stride ? a->stride : 4;
++    for (int i = 0; i < n; i++) {
++        float f = *(const float *)((const uint8_t *)a->ptr + (size_t)i * (size_t)step);
++        int v = f <= 0.0f ? 0 : (f >= 1.0f ? 255 : (int)(f * 255.0f + 0.5f));
++        memset(st->gs_col + i * 4, v, 4);
++    }
++    st->gs_col_ok = 1;
++}
++
+ /* ---- Shader & Program API ---- */
+ 
+ static uint32_t gl2_create_shader(void *ctx, uint32_t type) {
+@@ -834,20 +1063,24 @@
+                               const char *const *strings, const int *lengths) {
+     N31GL2Ctx *st = find_ctx(ctx);
+     if (!st || shader == 0 || shader >= MAX_SHADERS || !st->shaders[shader].used) return;
+-    if (st->shaders[shader].type != GL_FRAGMENT_SHADER) return;
+-
+-    char buf[2048];
++    enum { SRC_MAX = 16384 };
++    char *buf = malloc(SRC_MAX);
++    if (!buf) return;
+     size_t pos = 0;
+-    for (int i = 0; i < count && pos + 1 < sizeof(buf); i++) {
++    for (int i = 0; i < count && pos + 1 < SRC_MAX; i++) {
+         const char *s = strings ? strings[i] : NULL;
+         if (!s) continue;
+         size_t len = (lengths && lengths[i] >= 0) ? (size_t)lengths[i] : strlen(s);
+-        if (pos + len >= sizeof(buf)) len = sizeof(buf) - 1 - pos;
++        if (pos + len >= SRC_MAX) len = SRC_MAX - 1 - pos;
+         memcpy(buf + pos, s, len);
+         pos += len;
+     }
+     buf[pos] = '\0';
+-    parse_fragment_shader(&st->shaders[shader], buf);
++    if (st->shaders[shader].type == GL_FRAGMENT_SHADER)
++        parse_fragment_shader(&st->shaders[shader], buf);
++    gs_strip_comments(buf);
++    gs_parse(&st->shaders[shader].g, buf, st->shaders[shader].type != GL_FRAGMENT_SHADER);
++    free(buf);
+ }
+ 
+ static void gl2_compile_shader(void *ctx, uint32_t shader) {
+@@ -884,6 +1117,9 @@
+         p->s1_mod = sh->s1_mod;
+         p->has_t0 = sh->has_t0;
+         p->has_t1 = sh->has_t1;
++        p->gf = sh->g;
++    } else {
++        p->gv = sh->g;
+     }
+ }
+ 
+@@ -891,6 +1127,11 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, prog);
+     if (!p || !name || idx >= MAX_ATTRIBS) return;
++    if (strlen(name) < GAME_NAME) {
++        for (int i = 0; i < MAX_ATTRIBS; i++)
++            if (!strcmp(p->bind_name[i], name)) p->bind_name[i][0] = '\0';
++        memcpy(p->bind_name[idx], name, strlen(name) + 1);
++    }
+     if (strcmp(name, "vertex_position") == 0 || strstr(name, "pos") || strstr(name, "Pos"))
+         p->attr_pos = (int8_t)idx;
+     else if (strcmp(name, "vertex_color1") == 0)
+@@ -910,6 +1151,13 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, prog);
+     if (!p || !name) return -1;
++    if (p->game) {
++        if (!strcmp(name, p->gv.pos)) return p->attr_pos;
++        if (!strcmp(name, p->gv.col)) return p->attr_col;
++        if (!strcmp(name, p->gv.tc0)) return p->attr_tc0;
++        if (!strcmp(name, p->gv.tc1)) return p->attr_tc1;
++        return -1;
++    }
+     if (strcmp(name, "vertex_position") == 0) return p->attr_pos;
+     if (strcmp(name, "vertex_color") == 0 || strcmp(name, "vertex_color0") == 0) return p->attr_col;
+     if (strcmp(name, "vertex_texcoord0") == 0) return p->attr_tc0;
+@@ -919,7 +1167,11 @@
+ }
+ 
+ static void gl2_link_program(void *ctx, uint32_t prog) {
+-    (void)ctx; (void)prog;
++    N31GL2Ctx *st = find_ctx(ctx);
++    N31Program *p = get_prog(st, prog);
++    if (!p) return;
++    gs_link(p);
++    st->state_dirty = 1;
+ }
+ 
+ static void gl2_use_program(void *ctx, uint32_t prog) {
+@@ -966,6 +1218,14 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, prog);
+     if (!p || !name) return -1;
++    if (p->game) {
++        if (!strcmp(name, p->gv.mat0)) return ULOC_VERTEX_MATRIX;
++        if (!strcmp(name, p->gv.mat1)) return ULOC_GAME_MAT1;
++        if (!strcmp(name, p->gv.view)) return ULOC_GAME_VIEW;
++        if (!strcmp(name, p->gf.tex0)) return ULOC_TEXTURE0;
++        if (!strcmp(name, p->gf.ucol) || !strcmp(name, p->gv.ucol)) return ULOC_GAME_COLOR;
++        return ULOC_UNKNOWN;
++    }
+     if (strcmp(name, "vertex_matrix") == 0) return ULOC_VERTEX_MATRIX;
+     if (strcmp(name, "texmat0") == 0) return ULOC_TEXMAT0;
+     if (strcmp(name, "texmat1") == 0) return ULOC_TEXMAT1;
+@@ -1027,7 +1287,23 @@
+         p->blur_weights[1] = v1;
+         p->blur_weights[2] = v2;
+         p->blur_num_weights = 3;
++    }
++}
++
++static int gs_uniform4(N31GL2Ctx *st, N31Program *p, int loc, const float *v) {
++    if (loc == ULOC_GAME_COLOR) {
++        memcpy(p->ucol, v, 16);
++        p->has_ucol = 1;
++    } else if (loc == ULOC_GAME_VIEW) { /* gl_Position = vec4(view.xy * pos.xy + view.zw, ...) */
++        memset(p->gm[0], 0, 64);
++        p->gm[0][0] = v[0]; p->gm[0][5] = v[1]; p->gm[0][12] = v[2]; p->gm[0][13] = v[3];
++        p->gm[0][15] = 1.0f;
++        gs_set_matrix(p);
++    } else {
++        return 0;
+     }
++    st->state_dirty = 1;
++    return 1;
+ }
+ 
+ static void gl2_uniform4f(void *ctx, int loc, float v0, float v1, float v2, float v3) {
+@@ -1035,6 +1311,7 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, st ? st->current_prog : 0);
+     if (!p) return;
++    if (p->game && gs_uniform4(st, p, loc, v)) return;
+     if (loc == ULOC_TEXMAT0) {
+         memcpy(p->texmat0, v, 16);
+         p->has_tm0 = 1;
+@@ -1114,6 +1391,7 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, st ? st->current_prog : 0);
+     if (!p || !v || count <= 0) return;
++    if (p->game && gs_uniform4(st, p, loc, v)) return;
+     if (loc == ULOC_TEXMAT0) {
+         memcpy(p->texmat0, v, 16);
+         p->has_tm0 = 1;
+@@ -1138,6 +1416,16 @@
+     N31GL2Ctx *st = find_ctx(ctx);
+     N31Program *p = get_prog(st, st ? st->current_prog : 0);
+     if (!p || !v || count <= 0) return;
++    if (p->game) {
++        float *m = p->gm[loc == ULOC_GAME_MAT1 ? 1 : 0];
++        if (loc != ULOC_VERTEX_MATRIX && loc != ULOC_GAME_MAT1) return;
++        for (int r = 0; r < 4; r++)
++            for (int c = 0; c < 4; c++)
++                m[c * 4 + r] = transpose ? v[r * 4 + c] : v[c * 4 + r];
++        gs_set_matrix(p);
++        st->state_dirty = 1;
++        return;
++    }
+     if (loc == ULOC_VERTEX_MATRIX) {
+         if (!transpose) {
+             memcpy(p->vertex_matrix, v, 64);
+@@ -2102,6 +2390,7 @@
+     {
+         N31Attrib *a = &attrs[p->attr_pos];
+         int vsize = (a->size > 3) ? 3 : ((a->size < 2) ? 2 : a->size);
++        int vstride = (a->size > 3 && !a->stride) ? 4 * ((a->type == 0x1402u) ? 2 : (a->type == 0x1400u) ? 1 : 4) : a->stride;
+         BIND_VBO(a->vbo);
+         if (st->cached_vtx_cs != 2) {
+             st->hw_enable_cs(ctx, GL_VERTEX_ARRAY);
+@@ -2109,20 +2398,27 @@
+         }
+         if (!st->cached_vtx_ptr_valid ||
+             st->cached_vtx_vbo != a->vbo || st->cached_vtx_size != vsize ||
+-            st->cached_vtx_type != a->type || st->cached_vtx_stride != a->stride ||
++            st->cached_vtx_type != a->type || st->cached_vtx_stride != vstride ||
+             st->cached_vtx_ptr != a->ptr) {
+-            st->hw_vertex_ptr(ctx, vsize, a->type, a->stride, a->ptr);
++            st->hw_vertex_ptr(ctx, vsize, a->type, vstride, a->ptr);
+             st->cached_vtx_vbo = a->vbo;
+             st->cached_vtx_size = vsize;
+             st->cached_vtx_type = a->type;
+-            st->cached_vtx_stride = a->stride;
++            st->cached_vtx_stride = vstride;
+             st->cached_vtx_ptr = a->ptr;
+             st->cached_vtx_ptr_valid = 1;
+         }
+     }
+ 
+     /* 3. Vertex color */
+-    if (p->attr_col >= 0 && p->attr_col < MAX_ATTRIBS && attrs[p->attr_col].enabled &&
++    if (st->gs_col_ok) {
++        BIND_VBO(0);
++        if (st->cached_col_cs != 2) {
++            st->hw_enable_cs(ctx, GL_COLOR_ARRAY);
++            st->cached_col_cs = 2;
++        }
++        st->hw_color_ptr(ctx, 4, 0x1401u /* GL_UNSIGNED_BYTE */, 0, st->gs_col);
++    } else if (p->attr_col >= 0 && p->attr_col < MAX_ATTRIBS && attrs[p->attr_col].enabled &&
+         attrs[p->attr_col].size == 4 && is_gl1_col_type(attrs[p->attr_col].type) &&
+         (attrs[p->attr_col].vbo ? vbo_has_data(attrs[p->attr_col].vbo) : (attrs[p->attr_col].ptr != NULL))) {
+         N31Attrib *a = &attrs[p->attr_col];
+@@ -2141,6 +2437,10 @@
+         if (p->attr_col >= 0 && p->attr_col < MAX_ATTRIBS) {
+             float *c = attrs[p->attr_col].const_val;
+             c0 = c[0]; c1 = c[1]; c2 = c[2]; c3 = c[3];
++        }
++        if (p->game) {
++            int u = p->has_ucol;
++            c0 = u ? p->ucol[0] : 1.0f; c1 = u ? p->ucol[1] : 1.0f; c2 = u ? p->ucol[2] : 1.0f; c3 = u ? p->ucol[3] : 1.0f;
+         }
+         if (!st->cached_col4_valid ||
+             st->cached_col4[0] != c0 || st->cached_col4[1] != c1 ||
+@@ -2687,9 +2987,10 @@
+     if (!st || count <= 0) return;
+     N31Program *p = get_prog(st, st->current_prog);
+     if (p && p->frag_mode == FRAG_ZERO) return;
++    gs_widen_alpha(st, p, first, count, 0, 0, NULL);
+     if (!apply_gl2_state(st, ctx)) return;
+     sync_draw_hw_blend(st, ctx, p);
+-    maybe_clear_fullscreen_opaque(st, ctx, p, first, count, 0, 0, NULL);
++    if (!p || !p->game) maybe_clear_fullscreen_opaque(st, ctx, p, first, count, 0, 0, NULL);
+     if (p && p->frag_mode == FRAG_BLUR &&
+         draw_blur_multipass(st, ctx, p, 0, mode, first, count, 0, NULL))
+         return;
+@@ -2709,9 +3010,10 @@
+     if (st->elem_buf ? !vbo_has_data(st->elem_buf) : (indices == NULL)) return;
+     N31Program *p = get_prog(st, st->current_prog);
+     if (p && p->frag_mode == FRAG_ZERO) return;
++    gs_widen_alpha(st, p, 0, count, 1, type, indices);
+     if (!apply_gl2_state(st, ctx)) return;
+     sync_draw_hw_blend(st, ctx, p);
+-    if (!st->drew_since_flush && !st->cleared_since_flush) {
++    if ((!p || !p->game) && !st->drew_since_flush && !st->cleared_since_flush) {
+         maybe_clear_fullscreen_opaque(st, ctx, p, 0, count, 1, type, indices);
+     }
+     if (p && p->frag_mode == FRAG_BLUR &&
+@@ -3891,6 +4193,44 @@
+ static void gl2_prog_umat3(void *ctx, uint32_t prog, int32_t loc, int32_t cnt, uint8_t tr, const float *v) { (void)prog; gl2_uniform_matrix3fv(ctx, loc, cnt, tr, v); }
+ static void gl2_prog_umat4(void *ctx, uint32_t prog, int32_t loc, int32_t cnt, uint8_t tr, const float *v) { (void)prog; gl2_uniform_matrix4fv(ctx, loc, cnt, tr, v); }
+ 
++/* GLES 1.1 apps on iOS 6+ (GLI path, api == 1).
++ * The iOS 4.2.1 engine fills the fixed-point / OES entry points (glOrthof, glFrustumf, glDrawTexfOES,
++ * glColor4x, glResolveMultisampleFramebufferAPPLE ...) at dispatch slots 777..840. OpenGLES.framework calls
++ * them at 840..904 on iOS 6.1.6 and at 772 / 874..878 / 968..1026 on iOS 10.3.4, so every GLES 1.1 app that
++ * uses one of them jumped to NULL. Move them; anything the old engine lacks becomes a no-op. */
++#define GL1_OLD_FIRST 777
++#define GL1_OLD_COUNT 64
++/* iOS 10.3.4 slot of old slot 777 + i (read from its OpenGLES.framework) */
++static const uint16_t kGl1SlotsIOS10[GL1_OLD_COUNT] = {
++    968, 969, 878, 970, 971, 972, 973, 877, 974, 975, 976, 977, 978, 979, 980, 981, /* 777..792 */
++    982, 983, 984, 985, 986, 987, 988, 989, 990, 991, 992, 993, 994, 995, 996, 997, /* 793..808 */
++    998, 999, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007, 1008, 1009, 1010, 772, 1011, 1012, /* 809..824 */
++    1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020, 1021, 1022, 875, 876, 874, 1023, 1024, 1026, /* 825..840 */
++};
++static void gl1_remap_table(void **d, int ios7) {
++    void *old[GL1_OLD_COUNT];
++    void *volatile *vd = (void *volatile *)d;
++    /* iOS 6.1.6 has two tables of 914 slots (0..913) and EAGLContext's own state right behind them. Writing past
++     * 913 set its frame-statistics flag with a zero frame length, and -[EAGLContext presentRenderbuffer:] then
++     * looped forever on the first frame. */
++    int last = ios7 ? 1031 : 913;
++    for (int i = 0; i < GL1_OLD_COUNT; i++) old[i] = vd[GL1_OLD_FIRST + i];
++    for (int si = GL1_OLD_FIRST; si <= last; si++) vd[si] = (void *)gl2_noop_ret0;
++    for (int i = 0; i < GL1_OLD_COUNT; i++) {
++        int slot = ios7 ? kGl1SlotsIOS10[i] : (i == GL1_OLD_COUNT - 1 ? 904 : 840 + i);
++        if (old[i]) vd[slot] = old[i];
++    }
++    for (int si = 0; si <= last; si++) {
++        uintptr_t fn = (uintptr_t)vd[si];
++        if (!fn) {
++            vd[si] = (void *)gl2_noop_ret0;
++        } else if ((fn & 3u) == 0u) { /* the old engine's _DispatchCrash stub */
++            const uint32_t *ins = (const uint32_t *)fn;
++            if (ins[0] == 0xe3a03000u && ins[1] == 0xe5833000u) vd[si] = (void *)gl2_noop_ret0;
++        }
++    }
++}
++
+ __attribute__((visibility("default")))
+ int gliCreateContextWithShared(void **ctx_out, void *pf, void *shared_ctx,
+                                void **disp, void **disp2, uint32_t flags) {
+@@ -3914,6 +4254,11 @@
+         gli_klog("N31GLES2(GLI): wrap_create_context FAILED\n");
+         return 10002;
+     }
++    if (ok && *ctx_out && api == 1) {
++        int newer = dlsym((void *)(intptr_t)-2, "glInvalidateFramebuffer") != NULL;
++        gl1_remap_table(disp, newer);
++        if (disp2) gl1_remap_table(disp2, newer);
++    }
+     if (ok && *ctx_out && api == 2) {
+         static int is_ios7 = -1;
+         if (is_ios7 < 0) {
+@@ -3957,7 +4302,7 @@
+                 /* Wipe stale iOS 4.2.1 MBXGLEngine_hw GLES1 extension slots (755..920,
+                  * including _glDrawTexfvOES_Exec at 824/834 which collided with iOS 6
+                  * glProgramUniform*EXT in VectorKit / Maps!) before installing iOS 6 slots. */
+-                { void *volatile *vd = (void *volatile *)d; for (int si = 755; si <= 920; si++) vd[si] = (void *)gl2_noop_ret0; }
++                { void *volatile *vd = (void *volatile *)d; for (int si = 755; si < 914; si++) vd[si] = (void *)gl2_noop_ret0; }
+                 d[SLOT_BIND_VAO_IOS6]         = (void *)gl2_bind_vao;
+                 d[SLOT_DELETE_VAOS_IOS6]      = (void *)gl2_delete_vaos;
+                 d[SLOT_GEN_VAOS_IOS6]         = (void *)gl2_gen_vaos;
+@@ -4093,7 +4438,9 @@
+         gli_klog(buf);
+     }
+     if (!gHwBindView) return drawable ? 0 : 1;
+-    return gHwBindView(ctx, drawable, retained, format);
++    /* A drawable with kEAGLDrawablePropertyRetainedBacking asks for a copying present, which never reaches the screen here
++     * (Where's My Water drew 30 frames a second and showed none). Bind it as a normal swapping drawable. */
++    return gHwBindView(ctx, drawable, 0, format);
+ }
+ 
+ __attribute__((visibility("default")))

@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Builds the watchOS app again. The finished app is already in the folder watchOS.nanoapp, so you only need this
+if you change something.
+
+    ./watchos/app/build ~/NanoApps
+
+The folder is github.com/nfzerox/NanoApps at commit da072f0. Run "./start build" in it once first: that installs the
+compiler and the graphics library. You also need the Python packages pillow and pyelftools. The watchOS app is
+NanoApps' own iOS app with the changes in watchos.patch.
+"""
+import shutil
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PICTURE = """static const uint8_t {name}_px[{size}] __attribute__((aligned(4))) = {{
+{rows}
+}};
+const lv_image_dsc_t {name}_dsc = {{
+    .header.magic = LV_IMAGE_HEADER_MAGIC,
+    .header.cf = LV_COLOR_FORMAT_XRGB8888,
+    .header.flags = 0,
+    .header.w = {width}, .header.h = {width}, .header.stride = {stride},
+    .data_size = {size}, .data = {name}_px,
+}};
+"""
+
+
+def pictures(folder):
+    """The two pictures of a watch, as C code."""
+    from PIL import Image
+    code = ['#include "watchos_logo.h"\n']
+    for name, width in (("k_watchos_sm", 32), ("k_watchos_lg", 76)):
+        image = Image.open(HERE / f"logo-{width}.png").convert("RGB")
+        data = [part for y in range(width) for x in range(width) for part in (*image.getpixel((x, y))[::-1], 255)]
+        rows = "\n".join("    " + " ".join(f"0x{byte:02x}," for byte in data[i:i + 16]) for i in range(0, len(data), 16))
+        code.append(PICTURE.format(name=name, size=len(data), rows=rows, width=width, stride=width * 4))
+    (folder / "watchos_logo.c").write_text("\n".join(code))
+    (folder / "watchos_logo.h").write_text('#pragma once\n#include "lvgl/lvgl.h"\n'
+                                           "extern const lv_image_dsc_t k_watchos_sm_dsc; /* 32x32 */\n"
+                                           "extern const lv_image_dsc_t k_watchos_lg_dsc; /* 76x76 */\n")
+
+
+def main():
+    nanoapps = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) == 2 else None
+    if not nanoapps or not (nanoapps / "apps/ios/ios.c").exists():
+        raise SystemExit(__doc__)
+    folder = nanoapps / "apps/watchos"
+    folder.mkdir(exist_ok=True)
+    shutil.copy(nanoapps / "apps/ios/ios.c", folder / "watchos.c")
+    shutil.copy(nanoapps / "apps/ios/n31_apple_logo.h", folder)
+    subprocess.run(["patch", "-s", folder / "watchos.c", HERE / "watchos.patch"], check=True)
+    for name in ("Makefile", "Info.plist"):
+        shutil.copy(HERE / name, folder)
+    shutil.copy(HERE / "icon.png", folder / "icon_art.png")
+    pictures(folder)
+
+    subprocess.run(["make", "-s", "-C", folder, "clean"], stderr=subprocess.DEVNULL)
+    subprocess.run(["make", "-s", "-C", folder, f"PYTHON={sys.executable}"], check=True)
+    sys.path.insert(0, str(nanoapps / "tools"))
+    from package_app import package_app
+    with zipfile.ZipFile(package_app("watchos")) as package:
+        package.extractall(HERE.parent)
+    print("Built", HERE.parent / "watchOS.nanoapp")
+
+
+if __name__ == "__main__":
+    main()

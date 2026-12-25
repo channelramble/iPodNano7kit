@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Copies NanoApps, the iOS kernel and the iOS versions you name to the iPod.
 
-    ./copy-to-ipod ios2 ios3              versions you got with ./download
-    ./copy-to-ipod "ready/iOS 2.img"      an image you made yourself
+    ./copy-to-ipod ios2 ios3                  versions you got with ./download
+    ./copy-to-ipod "ready/iOS 2.img"          an image you made yourself
+    ./copy-to-ipod "ready/watchOS 2.1.img"    watchOS, together with its kernel and its app
 
 Plug the iPod in first, so that it shows up in Finder as a disk.
 An iOS version that is already on the iPod is left alone, because everything you did in it is saved
@@ -162,6 +163,16 @@ def copy_kernel(folder):
     print("  iOS kernel         ready" + (" (the repaired one)" if source == repaired else ""))
 
 
+def copy_watchos_app(ipod):
+    """watchOS images are started by their own app."""
+    target = ipod / "Apps" / "watchOS.nanoapp"
+    target.mkdir(parents=True, exist_ok=True)
+    for file in (HERE / "watchos" / "watchOS.nanoapp").iterdir():
+        shutil.copyfile(file, target / file.name)
+        drop_leftover(target / file.name)
+    print("  watchOS app        ready")
+
+
 def main():
     words = sys.argv[1:]
     replace, check = "--replace" in words, "--check" in words
@@ -179,8 +190,13 @@ def main():
             images.append(Image(source))
         elif Path(word).is_file() and Path(word).suffix.lower() in (".img", ".zip"):
             images.append(Image(Path(word)))
+            if images[-1].name.startswith("watchOS"):
+                kernel = Path(word).with_suffix(".bin")
+                if not kernel.exists():
+                    stop(f'"{kernel}" is missing. Every watchOS image needs the kernel that was made for it.')
+                others.append(kernel)
         elif Path(word).is_file() and Path(word).suffix.lower() == ".bin":
-            others.append(Path(word))       # the kernel that belongs to a watchOS image
+            others.append(Path(word))
         else:
             stop(f'There is no "{word}" here.\n{__doc__}')
 
@@ -194,6 +210,8 @@ def main():
         shutil.copyfile(file, folder / file.name)
         drop_leftover(folder / file.name)
         print(f"  {file.name:<18} ready")
+    if others:
+        copy_watchos_app(ipod)
 
     for image in images:
         there = folder / image.name

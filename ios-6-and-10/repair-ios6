@@ -1,0 +1,72 @@
+#!/usr/bin/env python3
+"""Makes an iOS 6 for the iPod in which games can draw.
+
+    ./ios-6-and-10/repair-ios6
+
+Takes the iOS 6 you got with "./download 2012 ios6", puts a repaired graphics library in, and writes
+"ready/iOS 6.img". Install games on it afterwards, with ./install-apps.
+"""
+import hashlib
+import os
+import plistlib
+import sys
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parent
+sys.path.insert(0, str(KIT / "tools"))
+import disk_image  # noqa: E402
+
+GRAPHICS = "System/Library/Frameworks/OpenGLES.framework/MBXGLEngine.bundle"
+ORIGINAL = "24dca3ac2d4e5db47c216f99c1a91b817e96359d5020101348a45a736d19f8e8"
+REPAIRED = "34ac7590015f044881d276ba33072a0d6f8e2693f4dbe9908bbe870de1887e11"
+
+
+def checksum(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def repair(root):
+    # Both files are the same library: apps look for one name, the Home Screen for the other.
+    library = (HERE / "graphics" / "MBXGL").read_bytes()
+    assert checksum(library) == REPAIRED, "graphics/MBXGL is damaged"
+    for name in ("MBXGL", "MBXGLEngine"):
+        file = root / GRAPHICS / name
+        if checksum(file.read_bytes()) != ORIGINAL:
+            raise SystemExit("This is not the iOS 6 from release 1.0.2, so I didn't change it.")
+        file.write_bytes(library)
+        file.chmod(0o755)
+
+    # iOS closes an app that isn't ready after 20 seconds. On the iPod most games need longer. This is Apple's own
+    # switch for that: backboardd, the program that watches over apps, reads it from its settings.
+    settings = root / "private/var/mobile/Library/Preferences/com.apple.backboardd.plist"
+    values = plistlib.loads(settings.read_bytes()) if settings.exists() else {}
+    values["BKNoWatchdogs"] = True
+    settings.write_bytes(plistlib.dumps(values, fmt=plistlib.FMT_BINARY))
+    settings.chmod(0o644)
+
+
+def main():
+    if len(sys.argv) > 1:
+        raise SystemExit(__doc__)
+    download = KIT / "downloads" / "iOS_6.zip"
+    if not download.exists():
+        raise SystemExit("iOS 6 is missing. Get it with: ./download ios6")
+    ready = KIT / "ready"
+    ready.mkdir(exist_ok=True)
+    image, work = ready / "iOS 6.img", ready / "iOS 6.img.part"
+    print("Unpacking iOS 6")
+    with zipfile.ZipFile(download) as archive, archive.open("iOS 6.img") as source, open(work, "wb") as target:
+        while data := source.read(8 << 20):
+            target.write(data)
+    print("Putting the repaired graphics library in")
+    with disk_image.opened(work, write=True) as root:
+        repair(root)
+    disk_image.finish(work)
+    os.replace(work, image)
+    print('Done. Now copy it to the iPod:\n  ./copy-to-ipod "ready/iOS 6.img"')
+
+
+if __name__ == "__main__":
+    main()

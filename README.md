@@ -138,6 +138,7 @@ and give the script your folder with `.ipa` files:
 - It uses [ideviceinstaller](https://github.com/libimobiledevice/ideviceinstaller) and gets it through
   [Homebrew](https://brew.sh) the first time.
 - **iPhone OS 2** needs another way, and it's worth it: [ten games on iPhone OS 2](iphone-os-2).
+- **iOS 6** needs [a repair](ios-6-and-10) first. Without it, games like Flappy Bird close themselves.
 - Looking for free ones? [Doom and a Game Boy player](https://github.com/HectorZarate/ipod-nano-ios-apps) made for this
   iPod, to build yourself.
 
@@ -150,9 +151,9 @@ What happened on the real iPod in the video, mostly at 684 MHz:
 | **iPhone OS 2.2.1** | **The best one to use.** Much more fluid than the others. The auto-rotation can get annoying |
 | **iPhone OS 3.1.3** | Slower and warmer, but runs a few more apps |
 | iPhone OS 1.1.5 | Quicker than iPhone OS 3, but janky. Fun with a [2008 jailbreak](iphone-os-1) |
-| iOS 6.1.6 | The menus lag. Settings took 13 seconds to open, and most games don't run |
-| iOS 10.3.4 | Seven minutes to start, unusable after that |
-| watchOS 2.1 | Starts, but is too slow and buggy to use |
+| iOS 6.1.6 | The menus lag. Settings took 13 seconds to open, and most games don't run, even with [the repair](ios-6-and-10) |
+| iOS 10.3.4 | Seven minutes to start, unusable after that. You have to [build it yourself](ios-6-and-10#ios-10) |
+| watchOS 2.1 | Starts, but is too slow and buggy to use. [This is how you get it](watchos) |
 | watchOS 1.0, an internal build | Starts much faster. It only has Apple's test apps, no watch face |
 
 Games, also on the real iPod:
@@ -200,6 +201,8 @@ The NanoApps project says steps 1 to 5 also work on Windows, by hand: use iTunes
 
 - [iphone-os-2/](iphone-os-2): put games like Angry Birds and Plants vs. Zombies on iPhone OS 2.
 - [iphone-os-1/](iphone-os-1): make a jailbroken iPhone OS 1 with Cydia, themes and Doom.
+- [watchos/](watchos): put watchOS 2.1 on the iPod, with its own app to start it.
+- [ios-6-and-10/](ios-6-and-10): repair iOS 6 so that games can run, and build iOS 10.
 - [kernel/](kernel): a small repair for the iOS kernel. iPhone OS 1 needs it.
 
 ## What isn't in here

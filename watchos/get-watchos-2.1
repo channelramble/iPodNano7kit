@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Makes watchOS 2.1 for the iPod.
+
+    ./watchos/get-watchos-2.1
+
+Downloads watchOS 2.1 for the first Apple Watch from Apple (925 MB) and changes it with the scripts of the project that
+made it run on the iPod. Writes "ready/watchOS 2.1.img" and "ready/watchOS 2.1.bin".
+"""
+import hashlib
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+KIT = Path(__file__).resolve().parent.parent
+DOWNLOADS, WORK, READY = KIT / "downloads" / "watchos", KIT / "work", KIT / "ready"
+PROJECT = "https://github.com/surfine/watchOS-but-on-iPod-nano"
+COMMIT = "7c01d4ceef0029a7cfb14b3a0138f892ba588d16"     # the version this was tested with
+RELEASE = f"{PROJECT}/releases/download/watchos-2.1"
+APPLE = ("https://secure-appldnld.apple.com/watch/os2.1/031-29536-20151208-ca603a1a-8eec-11e5-9b1f-e0c48b8beceb/"
+         "watch1,1_2.1_13s661_restore.ipsw",
+         924502956, "daa6a507ecd4288e7b9874967f824e7c6959f79be7b65cd331a2e3618385a316")
+KERNEL = (f"{RELEASE}/xnu_watchos.bin", 4677716, "410b3cad62495be9724b59e8ed0c54e3f2d6a62209d9d4417e540f61cc69ec43")
+SCREEN = (f"{RELEASE}/libn31ui.dylib", 89904, "6523cbb0def019a536ae44fd115701f35f39b00b1c41edadd91e3a2e92b63924")
+ROOM = 6 * 10 ** 9
+
+
+def checksum(file):
+    total = hashlib.sha256()
+    with open(file, "rb") as data:
+        while block := data.read(8 << 20):
+            total.update(block)
+    return total.hexdigest()
+
+
+def download(address, size, wanted):
+    file = DOWNLOADS / address.rsplit("/", 1)[1]
+    if file.exists() and file.stat().st_size == size and checksum(file) == wanted:
+        return file
+    unfinished = file.with_name(file.name + ".part")
+    if unfinished.exists() and unfinished.stat().st_size > size:
+        unfinished.unlink()
+    if not (unfinished.exists() and unfinished.stat().st_size == size):
+        print(f"Downloading {file.name} ({size / 1e6:.1f} MB)")
+        curl = ["curl", "-fL", "--retry", "5", "-C", "-", "--progress-bar", "-o", unfinished, address]
+        if subprocess.run(curl).returncode:
+            raise SystemExit("That didn't work. Run it again, it carries on where it was.")
+    if checksum(unfinished) != wanted:
+        unfinished.unlink()
+        raise SystemExit(f"{file.name} arrived damaged, so I removed it. Run it again.")
+    unfinished.replace(file)
+    return file
+
+
+def get_project():
+    folder = WORK / "watchOS-but-on-iPod-nano"
+    if not folder.exists():
+        for command in (["init", "-q", folder], ["-C", folder, "fetch", "-q", "--depth", "1", PROJECT, COMMIT],
+                        ["-C", folder, "-c", "advice.detachedHead=false", "checkout", "-q", "FETCH_HEAD"]):
+            if subprocess.run(["git", *command]).returncode:
+                shutil.rmtree(folder, ignore_errors=True)
+                raise SystemExit("The scripts of the project couldn't be downloaded. Check your internet connection and "
+                                 "run this again.")
+    commit = subprocess.run(["git", "-C", folder, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if commit != COMMIT:
+        raise SystemExit(f"{folder} is not complete. Delete that folder and run this again.")
+    return folder
+
+
+def make_image(project, system, screen):
+    """Runs the project's own script. It has to work on the Mac's own disk: on an external one, macOS 27 doesn't let it
+    open the image."""
+    log = WORK / "watchOS 2.1.log"
+    with tempfile.TemporaryDirectory(prefix="ipodnano7kit.") as folder:
+        if shutil.disk_usage(folder).free < ROOM:
+            raise SystemExit("This needs 6 GB of free space on your Mac's own disk while it works.")
+        with open(log, "w") as everything:
+            script = subprocess.Popen([project / "watchos/rebuild-watchos21.sh", "--shim", screen, "--ipsw", system,
+                                       "--out", folder], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            for line in script.stdout:
+                everything.write(line)
+                if line.startswith("["):
+                    print(" ", line.strip(), flush=True)
+        if script.wait():
+            raise SystemExit(f"That didn't work. What went wrong is at the end of this file:\n{log}")
+        unfinished = READY / "watchOS 2.1.img.part"
+        shutil.move(f"{folder}/watchOS 2.1.img", unfinished)
+        unfinished.replace(READY / "watchOS 2.1.img")
+
+
+def main():
+    if len(sys.argv) > 1:
+        raise SystemExit(__doc__)
+    if not shutil.which("ipsw"):
+        raise SystemExit("This needs a tool that unpacks Apple's file. Get it through Homebrew (https://brew.sh):\n"
+                         "  brew install blacktop/tap/ipsw\nThen run this again.")
+    for folder in (DOWNLOADS, WORK, READY):
+        folder.mkdir(parents=True, exist_ok=True)
+    kernel, screen, system = download(*KERNEL), download(*SCREEN), download(*APPLE)
+    print("Making watchOS 2.1")
+    make_image(get_project(), system, screen)
+    shutil.copyfile(kernel, READY / "watchOS 2.1.bin")
+    print('Done. This copies it to the iPod, with the app that starts it:\n'
+          '  ./copy-to-ipod "ready/watchOS 2.1.img"')
+
+
+if __name__ == "__main__":
+    main()
