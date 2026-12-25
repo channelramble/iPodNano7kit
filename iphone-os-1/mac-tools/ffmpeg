@@ -1,0 +1,18 @@
+#!/usr/bin/env python3
+"""The builder of the base system turns 15 seconds of its sample song into a WAV file with ffmpeg. A Mac doesn't have
+ffmpeg, but it has afconvert. "build" uses this file if there is no real ffmpeg. The builder calls it like this:
+
+    ffmpeg -y -i <song> -t 15 -ar 44100 -ac 2 -c:a pcm_s16le <wav file>
+"""
+import subprocess
+import sys
+import wave
+from pathlib import Path
+
+song, result = sys.argv[3], Path(sys.argv[-1])
+subprocess.run(["afconvert", "-f", "WAVE", "-d", "LEI16@44100", "-c", "2", song, result], check=True)
+whole = result.read_bytes()
+start = whole.index(b"data") + 8
+with wave.open(str(result), "wb") as short:
+    short.setparams((2, 2, 44100, 0, "NONE", ""))
+    short.writeframes(whole[start:start + 15 * 44100 * 2 * 2])

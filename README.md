@@ -143,7 +143,7 @@ What happened on the real iPod in the video, mostly at 684 MHz:
 |---|---|
 | **iPhone OS 2.2.1** | **The best one to use.** Much more fluid than the others. The auto-rotation can get annoying |
 | **iPhone OS 3.1.3** | Slower and warmer, but runs a few more apps |
-| iPhone OS 1.1.5 | Quicker than iPhone OS 3, but janky. Fun with a 2008 jailbreak |
+| iPhone OS 1.1.5 | Quicker than iPhone OS 3, but janky. Fun with a [2008 jailbreak](iphone-os-1) |
 | iOS 6.1.6 | The menus lag. Settings took 13 seconds to open, and most games don't run |
 | iOS 10.3.4 | Seven minutes to start, unusable after that |
 | watchOS 2.1 | Starts, but is too slow and buggy to use |
@@ -193,6 +193,7 @@ The NanoApps project says steps 1 to 5 also work on Windows, by hand: use iTunes
 ## More
 
 - [iphone-os-2/](iphone-os-2): put games like Angry Birds and Plants vs. Zombies on iPhone OS 2.
+- [iphone-os-1/](iphone-os-1): make a jailbroken iPhone OS 1 with Cydia, themes and Doom.
 - [kernel/](kernel): a small repair for the iOS kernel. iPhone OS 1 needs it.
 
 ## What isn't in here

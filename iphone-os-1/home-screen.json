@@ -1,0 +1,140 @@
+{
+ "pages": [
+  [
+   "com.apple.mobilecal",
+   "com.apple.mobileslideshow-Photos",
+   "com.apple.MobileAddressBook",
+   "com.apple.mobiletimer",
+   "com.apple.calculator",
+   "com.apple.Preferences",
+   "com.apple.youtube",
+   "com.apple.MobileStore",
+   "com.saurik.Cydia"
+  ],
+  [
+   "com.nullriver.iphone.Installer",
+   "com.nullriver.iphone.SummerBoard",
+   "com.thespicychicken.customize",
+   "com.googlecode.mobileterminal",
+   "com.googlecode.MobileFinder",
+   "com.bossprefs.bigboss",
+   "com.tatonetti.iphone.dockswap",
+   "com.nullriver.iphone.Launcher",
+   "com.google.code.MobileTextEdit"
+  ],
+  [
+   "com.natetrue.iphone.nesapp",
+   "com.zodtdd.gpsphone",
+   "org.swhite.iphone.doom",
+   "net.ations.cre.ttr",
+   "com.loodberg.carl.labyrinth",
+   "org.deliciousmonster.lightsoff",
+   "com.mccarron.iblackjack",
+   "org.alexs.Chess",
+   "com.nightwind.brickbreak"
+  ],
+  [
+   "org.zackb.sudoku",
+   "com.borngraphics.fivedice",
+   "com.lednerk.tictactoe",
+   "iphonemusicquiz.com.google.code",
+   "com.flippencorp.frotz",
+   "org.scummvm.scummvm.svn",
+   "com.jason.zune2",
+   "com.sadun.iLight",
+   "com.include7.mobiletodolist"
+  ],
+  [
+   "com.apple.mobilenotes",
+   "com.apple.Maps",
+   "com.apple.stocks",
+   "com.apple.weather",
+   "com.apple.mobilemail",
+   "com.zacharybrewstergeisz.books",
+   "com.kroo.iSplit",
+   "com.bricklife.touch",
+   "com.bricklife.map"
+  ]
+ ],
+ "zoom": {
+  "com.nullriver.iphone.Installer": 0,
+  "com.googlecode.MobileFinder": 0,
+  "com.tatonetti.iphone.dockswap": 3,
+  "com.nullriver.iphone.Launcher": 0,
+  "org.alexs.Chess": 0,
+  "com.zacharybrewstergeisz.books": 0,
+  "com.kroo.iSplit": 0,
+  "com.include7.mobiletodolist": 0,
+  "org.zackb.sudoku": 0,
+  "com.googlecode.mobileterminal": 0,
+  "com.nullriver.iphone.SummerBoard": 3,
+  "com.bossprefs.bigboss": 3,
+  "com.saurik.Cydia": 3,
+  "com.natetrue.iphone.nesapp": 3,
+  "com.zodtdd.gpsphone": 3,
+  "com.flippencorp.frotz": 3,
+  "com.google.code.MobileTextEdit": 3,
+  "com.mccarron.iblackjack": 3,
+  "com.borngraphics.fivedice": 3,
+  "com.lednerk.tictactoe": 3,
+  "com.stinkbot.iphone.isaber": 3,
+  "org.deliciousmonster.lightsoff": 3,
+  "net.ations.cre.ttr": 3,
+  "iphonemusicquiz.com.google.code": 3,
+  "net.metaatem.15_puzzle": 3,
+  "com.sadun.butterfly": 3,
+  "com.spiffytech.pigshooter": 3,
+  "com.jason.aquarium": 3,
+  "com.jason.zune2": 3,
+  "com.loodberg.carl.labyrinth": 3,
+  "com.bricklife.map": 3,
+  "com.bricklife.touch": 3,
+  "com.thespicychicken.customize": 3,
+  "org.swhite.iphone.doom": 3,
+  "org.scummvm.scummvm.svn": 3,
+  "com.nightwind.brickbreak": 3,
+  "com.sadun.iLight": 3
+ },
+ "packages": [
+  {
+   "app": "Aquarium.app",
+   "package": "nano.aquarium",
+   "name": "Aquarium",
+   "version": "1.0",
+   "section": "Games",
+   "text": "fish on your iPod nano"
+  },
+  {
+   "app": "PigShooter.app",
+   "package": "nano.pigshooter",
+   "name": "PigShooter",
+   "version": "1.0",
+   "section": "Games",
+   "text": "shoot flying pigs"
+  },
+  {
+   "app": "15.app",
+   "package": "nano.fifteen",
+   "name": "15 Puzzle",
+   "version": "1.0",
+   "section": "Games",
+   "text": "the sliding puzzle"
+  },
+  {
+   "app": "Butterfly.app",
+   "package": "nano.butterfly",
+   "name": "Butterfly",
+   "version": "1.0",
+   "section": "Toys",
+   "text": "a butterfly on the screen"
+  },
+  {
+   "app": "iSaber.app",
+   "package": "nano.isaber",
+   "name": "iSaber",
+   "version": "1.0",
+   "section": "Toys",
+   "text": "light saber with sound"
+  }
+ ]
+}

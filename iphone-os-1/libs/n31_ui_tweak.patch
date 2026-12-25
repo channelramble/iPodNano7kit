@@ -1,0 +1,286 @@
+--- a/n31/tools/n31_ui_tweak.c
++++ b/n31/tools/n31_ui_tweak.c
+@@ -2323,8 +2323,54 @@
+ 
+ static IMP gOrigPeriphSetTransform = NULL;
+ static IMP gOrigInputSetSetTransform = NULL;
++
++/* ---- iPhone OS 1: the keyboard's keys sat in the wrong place when an app isn't scaled ---- */
++static int n31_ios1_kbd_part(id v) {
++    const char *n = v ? class_getName(object_getClass(v)) : NULL;
++    return n && (strcmp(n, "UIKeyboardImpl") == 0 || strncmp(n, "UIKeyboardLayout", 16) == 0);
++}
++
++static IMP gOrigKbdImplFrame1 = NULL, gOrigKbdLayoutFrame1 = NULL;
++
++static CGRect n31_ios1_kbd_rect(CGRect f) {
++    if (f.size.w > 200.0f && f.size.w < 300.0f && f.size.h > 110.0f && f.size.h < 200.0f) {
++        f.origin.x = f.origin.y = 0.0f;
++        f.size.w = 320.0f;
++        f.size.h = 216.0f;
++    }
++    return f;
++}
++
++static void hook_kbdimpl_frame1(id self, SEL _cmd, CGRect f) {
++    ((void (*)(id, SEL, CGRect))gOrigKbdImplFrame1)(self, _cmd, n31_ios1_kbd_rect(f));
++}
++
++static void hook_kbdlayout_frame1(id self, SEL _cmd, CGRect f) {
++    ((void (*)(id, SEL, CGRect))gOrigKbdLayoutFrame1)(self, _cmd, n31_ios1_kbd_rect(f));
++}
+ 
++static void n31_ios1_fix_keys(id view, int d) {
++    id subs = (view && d < 4) ? MSG_ID(view, sSubviews) : NULL;
++    unsigned int n = subs ? MSG_UINT(subs, sCount) : 0;
++    for (unsigned int i = 0; i < n; i++) {
++        id sv = MSG_ID_UINT(subs, sObjAtIdx, i);
++        if (!n31_ios1_kbd_part(sv))
++            continue;
++        CGRect f = msg_rect(sv, sFrame), g = n31_ios1_kbd_rect(f);
++        if (g.size.w != f.size.w)
++            MSG_SET_RECT(sv, sSetFrame, g);
++        n31_ios1_fix_keys(sv, d + 1);
++    }
++}
++
++static void fit_keyboard_view_all(id view);
+ static void fit_keyboard_view(id view) {
++    fit_keyboard_view_all(view);
++    if (!objc_getClass("UIScreen") && gScaleWindowMode == N31_SCALE_NATIVE)
++        n31_ios1_fix_keys(view, 0);
++}
++
++static void fit_keyboard_view_all(id view) {
+     if (!n31_is_240w_mode() || !view || gInKbdFit || n31_inside_scaled_passcode_view(view)) return;
+     id sup = MSG_ID(view, sSuperview);
+     CGRect sb = sup ? msg_rect(sup, sBounds) : (CGRect){ {0.0f, 0.0f}, {gRealW, gRealH} };
+@@ -3483,6 +3529,18 @@
+     return r;
+ }
+ 
++/* iPhone OS 1: an app without a status bar gets the whole screen */
++static float n31_ios1_bar(void);
++
++static CGRect n31_ios1_content_rect(id self, SEL _cmd) {
++    CGRect r = hook_screen_appframe(self, _cmd);
++    if (!objc_getClass("UIScreen") && gScaleWindowMode == N31_SCALE_STRETCH && n31_ios1_bar() < 1.0f) {
++        r.size.h += r.origin.y;
++        r.origin.y = 0.0f;
++    }
++    return r;
++}
++
+ static CGSize hook_hardware_screen_size(id self, SEL _cmd) {
+     (void)self; (void)_cmd;
+     CGSize sz;
+@@ -3499,6 +3557,107 @@
+ static CGRect hook_screen_bounds_orient(id self, SEL _cmd, int orient) {
+     (void)orient;
+     return hook_screen_bounds(self, _cmd);
++}
++
++/* ---- iPhone OS 1: methods of UIView that don't exist there. Every app with a keyboard stopped without them ---- */
++static BOOL n31_ios1_are_anim(id self, SEL _cmd) {
++    (void)self;
++    (void)_cmd;
++    return 1;
++}
++
++static void n31_ios1_set_anim(id self, SEL _cmd, BOOL on) {
++    (void)_cmd;
++    MSG_VOID(self, sel_registerName(on ? "enableAnimation" : "disableAnimation"));
++}
++
++static void n31_ios1_content_mode(id self, SEL _cmd, int mode) {
++    (void)self;
++    (void)_cmd;
++    (void)mode;
++}
++
++static void n31_ios1_clips(id self, SEL _cmd, BOOL on) {
++    (void)_cmd;
++    MSG_SET_BOOL(self, sel_registerName("setClipsSubviews:"), on);
++}
++
++/* ---- iPhone OS 1: windows that start below the status bar stay below it when they are stretched ---- */
++#define N31_BELOW_MAX 16
++static id gBelowBar[N31_BELOW_MAX];
++
++static int is_below_bar(id w) {
++    for (int i = 0; i < N31_BELOW_MAX; i++)
++        if (gBelowBar[i] == w)
++            return 1;
++    return 0;
++}
++
++static float n31_ios1_bar(void) {
++    Class h = objc_getClass("UIHardware");
++    return h ? MSG_FLT((id)h, sel_registerName("statusBarHeight")) : 20.0f;
++}
++
++static IMP gOrigBarHeight1 = NULL, gOrigBarMode1 = NULL;
++static int gBarHidden1 = 0;
++static id gMainWin1 = NULL; /* the app's first window */
++static void apply_window_gpu_scale(id win);
++
++static void n31_ios1_bar_changed(void) {
++    if (gMainWin1 && is_below_bar(gMainWin1))
++        apply_window_gpu_scale(gMainWin1);
++}
++
++static void hook_bar_height1(id self, SEL _cmd, float h) {
++    if (gOrigBarHeight1)
++        ((void (*)(id, SEL, float))gOrigBarHeight1)(self, _cmd, h);
++    n31_ios1_bar_changed();
++}
++
++/* modes 2 and 4 hide the bar */
++static void hook_bar_mode1(id self, SEL _cmd, int mode, int orient, float dur, int fence, int anim) {
++    if (gOrigBarMode1)
++        ((void (*)(id, SEL, int, int, float, int, int))gOrigBarMode1)(self, _cmd, mode, orient, dur, fence, anim);
++    int hidden = (mode == 2 || mode == 4);
++    if (hidden != gBarHidden1) {
++        gBarHidden1 = hidden;
++        n31_ios1_bar_changed();
++    }
++}
++
++/* The first window of an app is black where the app draws nothing. Doom's edges showed the Home Screen. */
++static void n31_ios1_black(id w) {
++    static int done;
++    if (done || !w || objc_getClass("UIScreen") || gScaleWindowMode != N31_SCALE_STRETCH)
++        return;
++    done = 1;
++    gMainWin1 = w;
++    id l = MSG_ID(w, sel_registerName("_layer"));
++    if (!l || MSG_ID(l, sel_registerName("backgroundColor")))
++        return;
++    void *(*sp)(void) = (void *(*)(void))dlsym((void *)-2, "CGColorSpaceCreateDeviceRGB");
++    void *(*mk)(void *, const float *) = (void *(*)(void *, const float *))dlsym((void *)-2, "CGColorCreate");
++    float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++    void *s = sp ? sp() : NULL, *c = (s && mk) ? mk(s, black) : NULL;
++    if (c)
++        MSG_VOID1(l, sel_registerName("setBackgroundColor:"), (id)c);
++}
++
++static void note_window_frame(id w, CGRect f) {
++    if (!w || objc_getClass("UIScreen")) /* not iPhone OS 1 */
++        return;
++    int below = f.origin.y > 15.0f && f.origin.y < 25.0f && f.size.w > 300.0f && f.size.h > 400.0f, slot = -1;
++    for (int i = 0; i < N31_BELOW_MAX; i++) {
++        if (gBelowBar[i] == w) {
++            if (!below)
++                gBelowBar[i] = NULL;
++            return;
++        }
++        if (!gBelowBar[i] && slot < 0)
++            slot = i;
++    }
++    if (below && slot >= 0)
++        gBelowBar[slot] = w;
+ }
+ 
+ static void apply_window_gpu_scale(id win) {
+@@ -3527,8 +3686,14 @@
+         /* 320x576 @ 0.75x -> exact 240x432 with 1:1 aspect ratio */
+         sx = sy = gRealW / vw;
+     }
++    float top = 0.0f;
++    if (gScaleWindowMode == N31_SCALE_STRETCH && is_below_bar(win) && !gBarHidden1 && n31_ios1_bar() > 1.0f) {
++        top = 20.0f;
++        vh -= 20.0f;
++        sy = (gRealH - top) / vh;
++    }
+     CGRect b = { { 0.0f, 0.0f }, { vw, vh } };
+-    CGPoint ctr = { gRealW * 0.5f, gRealH * 0.5f };
++    CGPoint ctr = {gRealW * 0.5f, top + (gRealH - top) * 0.5f};
+     MSG_SET_RECT(win, sSetBounds, b);
+     MSG_SET_PT(win, sSetCenter, ctr);
+     MSG_SET_XFORM(win, sSetTransform, make_scale(sx, sy));
+@@ -3564,6 +3729,7 @@
+ 
+ static id hook_win_initframe(id self, SEL _cmd, CGRect f) {
+     id res = gOrigWindowInitFrame ? ((id (*)(id, SEL, CGRect))gOrigWindowInitFrame)(self, _cmd, f) : self;
++    note_window_frame(res, f);
+     apply_window_gpu_scale(res);
+     return res;
+ }
+@@ -3576,6 +3742,7 @@
+ 
+ static void hook_win_setframe(id self, SEL _cmd, CGRect f) {
+     if (gOrigWindowSetFrame) ((void (*)(id, SEL, CGRect))gOrigWindowSetFrame)(self, _cmd, f);
++    note_window_frame(self, f);
+     apply_window_gpu_scale(self);
+ }
+ 
+@@ -3586,16 +3753,19 @@
+ 
+ static void hook_win_makekey(id self, SEL _cmd) {
+     if (gOrigWindowMakeKey) ((void (*)(id, SEL))gOrigWindowMakeKey)(self, _cmd);
++    n31_ios1_black(self);
+     apply_window_gpu_scale(self);
+ }
+ 
+ static void hook_win_orderfront(id self, SEL _cmd, id sender) {
+     if (gOrigWindowOrderFront) ((void (*)(id, SEL, id))gOrigWindowOrderFront)(self, _cmd, sender);
++    n31_ios1_black(self);
+     apply_window_gpu_scale(self);
+ }
+ 
+ static void hook_win_makekey_orderfront(id self, SEL _cmd, id sender) {
+     if (gOrigWindowMakeKeyOrderFront) ((void (*)(id, SEL, id))gOrigWindowMakeKeyOrderFront)(self, _cmd, sender);
++    n31_ios1_black(self);
+     apply_window_gpu_scale(self);
+ }
+ 
+@@ -6969,6 +7139,17 @@
+     sImageView        = sel_registerName("imageView");
+     sAreAnimationsEnabled = sel_registerName("areAnimationsEnabled");
+     sSetAnimationsEnabled = sel_registerName("setAnimationsEnabled:");
++    if (gClsUIView) {
++        Class meta = object_getClass((id)gClsUIView);
++        if (meta && !class_getInstanceMethod(meta, sAreAnimationsEnabled)) {
++            class_addMethod(meta, sAreAnimationsEnabled, (IMP)n31_ios1_are_anim, "c@:");
++            class_addMethod(meta, sSetAnimationsEnabled, (IMP)n31_ios1_set_anim, "v@:c");
++            if (!class_getInstanceMethod(gClsUIView, sSetContentMode))
++                class_addMethod(gClsUIView, sSetContentMode, (IMP)n31_ios1_content_mode, "v@:i");
++            if (!class_getInstanceMethod(gClsUIView, sSetClipsToBounds))
++                class_addMethod(gClsUIView, sSetClipsToBounds, (IMP)n31_ios1_clips, "v@:c");
++        }
++    }
+ 
+     const char *bid = NULL;
+     Class clsBundle = objc_getClass("NSBundle");
+@@ -7031,7 +7212,7 @@
+         gOrigScreenAppFrame     = swizzle_inst("UIScreen", "applicationFrame", (IMP)hook_screen_appframe);
+         (void)swizzle_inst("UIScreen", "_referenceBounds", (IMP)hook_screen_bounds);
+         (void)swizzle_inst("UIScreen", "_boundsForInterfaceOrientation:", (IMP)hook_screen_bounds_orient);
+-        (void)swizzle_cls("UIHardware", "fullScreenApplicationContentRect", (IMP)hook_screen_appframe);
++        (void)swizzle_cls("UIHardware", "fullScreenApplicationContentRect", (IMP)n31_ios1_content_rect);
+         (void)swizzle_cls("UIHardware", "mainScreenSize", (IMP)hook_hardware_screen_size);
+         gOrigWindowInitFrame       = swizzle_inst("UIWindow", "initWithFrame:", (IMP)hook_win_initframe);
+         gOrigWindowInitContentRect = swizzle_inst("UIWindow", "initWithContentRect:", (IMP)hook_win_initcontentrect);
+@@ -7040,6 +7221,11 @@
+         gOrigWindowMakeKey         = swizzle_inst("UIWindow", "makeKeyAndVisible", (IMP)hook_win_makekey);
+         gOrigWindowOrderFront      = swizzle_inst("UIWindow", "orderFront:", (IMP)hook_win_orderfront);
+         gOrigWindowMakeKeyOrderFront = swizzle_inst("UIWindow", "makeKeyAndOrderFront:", (IMP)hook_win_makekey_orderfront);
++        if (!objc_getClass("UIScreen")) { /* iPhone OS 1: scaled apps leave this function a few lines further down */
++            gOrigBarMode1 = swizzle_inst(
++                "UIApplication", "setStatusBarMode:orientation:duration:fenceID:animation:", (IMP)hook_bar_mode1);
++            gOrigBarHeight1 = swizzle_cls("UIHardware", "_setStatusBarHeight:", (IMP)hook_bar_height1);
++        }
+         /* In More Compatible mode (native 240 width, scaled height), keep 240px keyboard/alert hooks! */
+         if (gScaleWindowMode != N31_SCALE_COMPAT)
+             return;
+@@ -7058,6 +7244,10 @@
+     gOrigInputSetSetFrame    = swizzle_inst("UIInputSetHostView", "setFrame:", (IMP)hook_inputset_setframe);
+     gOrigInputSetSetCenter   = swizzle_inst("UIInputSetHostView", "setCenter:", (IMP)hook_inputset_setcenter);
+     gOrigInputSetSetTransform = swizzle_inst("UIInputSetHostView", "setTransform:", (IMP)hook_inputset_settransform);
++    if (!objc_getClass("UIScreen")) { /* iPhone OS 1 */
++        gOrigKbdImplFrame1 = swizzle_inst("UIKeyboardImpl", "setFrame:", (IMP)hook_kbdimpl_frame1);
++        gOrigKbdLayoutFrame1 = swizzle_inst("UIKeyboardLayout", "setFrame:", (IMP)hook_kbdlayout_frame1);
++    }
+     gOrigKbdLayout         = swizzle_inst("UIKeyboard", "layoutSubviews", (IMP)hook_kbd_layout);
+     gOrigSBDevLockLayout   = swizzle_inst("SBDeviceLockView", "layoutSubviews", (IMP)hook_sbdevlock_layout);
+     gOrigSBUIPasscodeLayout = swizzle_inst("SBUIPasscodeLockViewBase", "layoutSubviews", (IMP)hook_sbuipasscode_layout);

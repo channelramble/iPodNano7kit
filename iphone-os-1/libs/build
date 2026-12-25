@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Builds the four small programs in this folder from their source. They are already here, so you only need this if you
+change them.
+
+    ./iphone-os-1/libs/build ~/iOSOniPodNano
+
+The folder is github.com/nfzerox/iOSOniPodNano at release 1.0.2, after "./start build" ran in it once. That gives you
+a linker that still knows the first iPhones.
+
+libn31ui.dylib is the project's own library that fits iPhone OS to the iPod's screen, with n31_ui_tweak.patch on top.
+"""
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    port = Path(sys.argv[1]).expanduser().resolve() if len(sys.argv) == 2 else None
+    if not port or not (port / "build" / "dylib1_ios2.o").exists():
+        raise SystemExit(__doc__)
+    n31 = port / "n31"
+    system = [n31 / "sdk/armv6/libSystem.B.dylib", n31 / "sdk/armv6/libobjc.A.dylib"]
+    extensions = "/Library/MicroInjector/DynamicLibraries/"
+
+    with tempfile.TemporaryDirectory() as folder:
+        def compile(source, *options):
+            result = f"{folder}/{Path(source).stem}.o"
+            subprocess.run(["xcrun", "clang", "-target", "armv6-apple-ios2.0", "-ffixed-r9", "-O2",
+                            "-fno-stack-protector", "-w", *options, "-c", source, "-o", result], check=True)
+            return result
+
+        def link(result, *options):
+            subprocess.run([n31 / "tools/ld_wrapper.sh", "-arch", "armv6", "-iphoneos_version_min", "2.0", *options,
+                            "-o", HERE / result], check=True)
+            print("Built", result)
+
+        def library(source, result, name, *options):
+            link(result, "-dylib", *options, "-install_name", name, port / "build/dylib1_ios2.o", source, *system)
+
+        changed = f"{folder}/n31_ui_tweak.c"
+        subprocess.run(["patch", "-s", "-o", changed, n31 / "tools/n31_ui_tweak.c", HERE / "n31_ui_tweak.patch"], check=True)
+        library(compile(changed, f"-I{n31 / 'tools'}"), "libn31ui.dylib", "/usr/lib/libn31ui.dylib", "-bind_at_load")
+        for name in ("NanoThemes", "ScummFix"):
+            library(compile(HERE / f"{name}.c"), f"{name}.dylib", f"{extensions}{name}.dylib")
+        link("cydia_start", "-static", "-e", "__start", compile(HERE / "cydia_start.c", "-fno-builtin"))
+
+
+if __name__ == "__main__":
+    main()

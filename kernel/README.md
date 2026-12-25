@@ -16,7 +16,7 @@ repaired kernel on the iPod. To go back to the original, delete `xnu_ios.repaire
 | A program comes back from a signal, and the call before it counts as failed | Terminal, BossPrefs and other apps that start programs didn't work |
 | Two 16-bit picture formats are swapped | Wrong colours in games on iPhone OS 1 |
 
-**Do you need it?** For iPhone OS 1, yes. iPhone OS 2 and 3 work with either kernel. iOS 6 and iOS 10 were only used
-with the original one.
+**Do you need it?** For [iPhone OS 1](../iphone-os-1), yes. iPhone OS 2 and 3 work with either kernel. iOS 6 and
+iOS 10 were only used with the original one.
 
 It only works with the kernel of release 1.0.2 and changes nothing if it finds another one.

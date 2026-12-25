@@ -1,0 +1,118 @@
+#!/usr/bin/env python3
+"""Makes a jailbroken iPhone OS 1 for the iPod, with Cydia, themes, and games and tools from 2007 and 2008.
+
+    ./iphone-os-1/build
+    ./iphone-os-1/build ~/Downloads/MyROMs
+
+Downloads 235 MB from Apple and from the pages of the projects, checks every file, and writes "ready/iOS 1.img".
+If you give it a folder, the .nes and .gba files in it are added for the two console players.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+KIT = HERE.parent
+sys.path.insert(0, str(KIT / "tools"))
+sys.path.insert(0, str(HERE))
+import disk_image  # noqa: E402
+import jailbreak  # noqa: E402
+
+DOWNLOADS, WORK, READY = KIT / "downloads" / "iphone-os-1", KIT / "work", KIT / "ready"
+PORT = "https://github.com/nfzerox/iOSOniPodNano.git"
+RELEASE, COMMIT = "1.0.2", "523f334a20a1cb77a6eb2aa8a708d7c59419c710"
+SIZE_MB = 700           # the port makes 350 MB, too small for the apps
+
+
+def is_complete(file, part):
+    return (file.exists() and file.stat().st_size == part["size"]
+            and hashlib.sha256(file.read_bytes()).hexdigest() == part["sha256"])
+
+
+def download_one(part):
+    file = DOWNLOADS / part["file"]
+    if is_complete(file, part):
+        return None
+    unfinished = DOWNLOADS / (part["file"] + ".part")
+    if unfinished.exists() and unfinished.stat().st_size >= part["size"]:
+        unfinished.unlink()
+    print(f"  {part['what']} ({part['size'] / 1e6:.1f} MB)")
+    result = subprocess.run(["curl", "-fsSL", "--retry", "3", "-C", "-", "-o", unfinished, part["url"]])
+    if result.returncode:
+        return f"{part['what']} couldn't be downloaded: {part['url']}"
+    if not is_complete(unfinished, part):
+        unfinished.unlink()
+        return f"{part['what']} is not the file this was made for: {part['url']}"
+    unfinished.replace(file)
+    return None
+
+
+def download():
+    print("Downloading what's missing")
+    DOWNLOADS.mkdir(parents=True, exist_ok=True)
+    parts = json.loads((HERE / "parts.json").read_text())
+    with ThreadPoolExecutor(4) as several:
+        problems = [problem for problem in several.map(download_one, parts) if problem]
+    if problems:
+        raise SystemExit("\n".join(problems) + "\nRun it again in a while, finished files are kept.")
+
+
+def make_base():
+    """A plain iPhone OS 1.1.5 for the iPod, with the builder of the project that made it run there."""
+    base = WORK / "iPhone OS 1 base.img"
+    if base.exists():
+        return base
+    print("Making the base system")
+    port = WORK / "iOSOniPodNano"
+    if not port.exists():
+        subprocess.run(["git", "clone", "-q", "-c", "advice.detachedHead=false", "--depth", "1", "--branch", RELEASE,
+                        PORT, port], check=True)
+    commit = subprocess.run(["git", "-C", port, "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+    if commit != COMMIT:
+        raise SystemExit(f"{port} is not release {RELEASE}. Delete that folder and run this again.")
+
+    # The builder would compile this library itself, with tools that a fresh Mac doesn't have. This is the same
+    # library, with repairs for iPhone OS 1.
+    (port / "build").mkdir(exist_ok=True)
+    shutil.copyfile(HERE / "libs" / "libn31ui.dylib", port / "build" / "libn31ui_ios2.dylib")
+
+    environment = dict(os.environ)
+    if not shutil.which("ffmpeg"):
+        environment["PATH"] = f"{HERE / 'mac-tools'}:{environment['PATH']}"
+    unfinished, log = WORK / "iPhone OS 1 base.img.part", WORK / "iPhone OS 1 base.log"
+    with open(log, "wb") as output:
+        result = subprocess.run([sys.executable, port / "n31/tools/build_ios1_rootfs.py", "--out", unfinished,
+                                 "--ipsw", DOWNLOADS / "iPod1,1_1.1.5_4B1_Restore.ipsw", "--size-mb", str(SIZE_MB)],
+                                stdout=output, stderr=output, env=environment)
+    if result.returncode:
+        raise SystemExit(f"The base system couldn't be made. What went wrong is at the end of this file:\n{log}")
+    unfinished.replace(base)
+    return base
+
+
+def main():
+    if len(sys.argv) > 2 or len(sys.argv) == 2 and not Path(sys.argv[1]).is_dir():
+        raise SystemExit(__doc__)
+    roms = Path(sys.argv[1]) if len(sys.argv) == 2 else None
+    for folder in (WORK, READY):
+        folder.mkdir(exist_ok=True)
+    download()
+    base = make_base()
+
+    unfinished = READY / "iOS 1.img.part"
+    shutil.copyfile(base, unfinished)
+    with disk_image.opened(unfinished, write=True) as root:
+        apps = jailbreak.install(root, DOWNLOADS, roms)
+    disk_image.finish(unfinished)
+    unfinished.replace(READY / "iOS 1.img")
+    print(f"\nDone, with {apps} apps. iPhone OS 1 needs the repaired kernel. This copies both to the iPod:\n"
+          '  ./kernel/repair-kernel\n  ./copy-to-ipod "ready/iOS 1.img"')
+
+
+if __name__ == "__main__":
+    main()

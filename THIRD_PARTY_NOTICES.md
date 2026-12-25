@@ -7,6 +7,7 @@ The MIT license in this repository covers its original code. It does not cover w
 | File | From | License |
 |---|---|---|
 | `tools/hfs_fix_owners.py` | [nfzerox/iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano), release 1.0.2, unchanged except for a note at the top | MIT, text below |
+| `iphone-os-1/libs/libn31ui.dylib` and `n31_ui_tweak.patch` | the same project, `n31/tools/n31_ui_tweak.c` with changes for iPhone OS 1 | MIT, text below |
 
 <details>
 <summary>The license of iOSOniPodNano</summary>
@@ -43,6 +44,7 @@ SOFTWARE.
 |---|---|---|
 | NanoApps (`NanoApps-*.ipsw`, `NanoApps-disk.zip`) | [nfzerox/NanoApps](https://github.com/nfzerox/NanoApps) | MIT, with parts of others listed there. The `.ipsw` files contain Apple's iPod software |
 | iOS on iPod nano (`xnu_ios.bin`, `iOS_*.zip`) | [nfzerox/iOSOniPodNano](https://github.com/nfzerox/iOSOniPodNano) | MIT for the project's own code. The images contain Apple's iOS |
+| iPhone OS 1.1.5, Cydia, and the apps and games in `iphone-os-1/parts.json` | the addresses in that file: Apple, and the pages of the projects | Each has its own. They belong to their authors |
 | ideviceinstaller | [libimobiledevice](https://github.com/libimobiledevice/ideviceinstaller) | GPL-2.0-or-later |
 
 Apple's software remains Apple's. None of it is in this repository.
