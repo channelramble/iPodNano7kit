@@ -5,14 +5,20 @@ scripts that do the boring parts, and the changes that make more games run.
 
 The iPod keeps its normal system. iOS is an app on it that you open when you want it.
 
+<p align="center">
+  <img src="pictures/home-screens.png" width="576" alt="Home Screens of iPhone OS 1, 2 and 3 on the iPod's tall screen, with games like Doom and Cut the Rope">
+  <br>
+  <sub>iPhone OS 1 with its jailbreak, iPhone OS 2 with games, and iPhone OS 3. Pictures from the emulator.</sub>
+</p>
+
 **In a hurry?** Follow steps 1 to 5 with iPhone OS 2 and iPhone OS 3. Those are the two that are worth using.
 
 ## What you need
 
 - An **iPod nano 7th generation**: 2.5-inch screen, round Home button, model A1446 on the back. Other nanos don't work.
 - A **Mac** and a **Lightning to USB-A cable**. On a Mac with only USB-C, add a USB-C to USB-A adapter.
-- **5.3 GB of free space on the iPod** for one iOS version: 4.3 GB for iOS and 1 GB so that it can save. A second one
-  needs 4.3 GB more.
+- **5.3 GB of free space on the iPod** for iPhone OS 2 or 3: 4.3 GB for the system and 1 GB so that it can save. For
+  both you need 9.6 GB.
 - About an hour. Most of it is waiting: in the video, copying took about 20 minutes a time.
 
 Back up your music and photos first. If you ever want everything gone, select the iPod in Finder and click
