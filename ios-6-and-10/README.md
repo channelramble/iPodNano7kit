@@ -68,7 +68,7 @@ The library comes ready to use. [`graphics/build`](graphics/build) makes it agai
 
 The project calls iOS 10 experimental and has no finished one to download. You make it yourself from Apple's files, with
 one command of the project. **On the real iPod in the video it took seven minutes to start and was unusable after
-that.** That one had ten games in it.
+that.** That one also had ten games in it. In the emulator none of them got as far as playing, so they are left out here.
 
 You need [Homebrew](https://brew.sh), about 10 GB of free space on the Mac, and 4.6 GB on the iPod: 3.6 GB for iOS 10
 and 1 GB so that it can save.
@@ -101,4 +101,5 @@ and 1 GB so that it can save.
 
 After that you can delete the folder `iOSOniPodNano`. It takes up several GB.
 
-For this guide, iOS 10 was built again like this from a fresh copy of the project, but that one hasn't been started yet.
+For this guide, iOS 10 was built again with exactly these steps. In the emulator it opened its Home Screen after a good
+five minutes.
