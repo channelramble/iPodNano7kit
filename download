@@ -1,0 +1,65 @@
+#!/bin/bash
+# Downloads what you need and checks every file. Everything comes from the projects' own pages on GitHub.
+#
+#   ./download 2012 ios2 ios3
+#
+# First the year of your iPod nano (2012 or 2015), then the iOS versions you want:
+#   ios2   ios3   ios4   ios4.3.5   ios5   ios6
+#
+# The files end up in the "downloads" folder. You can stop it and run it again: it carries on where it was.
+set -uo pipefail
+here="$(cd "$(dirname "$0")" && pwd)"
+cd "$here" || exit 1
+
+# The versions used in the video. They were made for each other, so they are not mixed with newer ones here.
+nanoapps=https://github.com/nfzerox/NanoApps/releases/download/build-da072f0159c5c1af324c8a679cc618624fa9007a
+ios=https://github.com/nfzerox/iOSOniPodNano/releases/download/1.0.2
+
+usage() { sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+[ $# -gt 0 ] || usage
+
+# One line per file: address, size in bytes, SHA-256
+wanted=()
+want() { wanted+=("$1 $2 $3"); }
+
+want $nanoapps/NanoApps-disk.zip 10069383 f9911b974005294033017761aaa998f5806f930b7c9edcbdd9d2e56793755bc3
+want $ios/xnu_ios.bin 4702020 97902486163ae2fb88eb49ef257b6d999a0901efe2162682be2062302782cc99
+for arg in "$@"; do
+  case "$arg" in
+    2012)     want $nanoapps/NanoApps-2012-Model.ipsw 193264616 6949351d44cba4d163810de243fa3fcf30e717970f1e034361eb1b609a68b346 ;;
+    2015)     want $nanoapps/NanoApps-2015-Model.ipsw 193264631 fd1e491ce0c1c38141dde5d9c072c6a59211996e16b3f98bbaabb0e5327b899c ;;
+    ios2)     want $ios/iOS_2.zip 259319829 2fe1c5ea08d1223766a79c8a681cb1e9db120acc98e762d20d73b1eadcc25eba ;;
+    ios3)     want $ios/iOS_3.zip 294407725 a07ce31df2ef5de06e90620caa2ae3d576b2bfe824334fce1205373e64594871 ;;
+    ios4)     want $ios/iOS_4.zip 415940919 af03b57a7eaed87c95c01cddccd65415636c95542fa9b69a4510326d7a4eb5ac ;;
+    ios4.3.5) want $ios/iOS_4_3_5.zip 468100503 49d578e3a67ce8df4918f2d75d5d558db0068027a49195ad399d134ba52cc0b6 ;;
+    ios5)     want $ios/iOS_5.zip 753755691 84f4f3bcf3cfb91d6d42762dddbca6f6f36b58e787958b17e483a7499df34a21 ;;
+    ios6)     want $ios/iOS_6.zip 906571290 423fd39e2d99c697b28e2b2d0c3e6760c182f9f34e3d7935c7f54379b9a68d78 ;;
+    *)        echo "I don't know \"$arg\"."; echo; usage ;;
+  esac
+done
+
+is_good() { [ -f "$1" ] && [ "$(stat -f %z "$1")" = "$2" ] && [ "$(shasum -a 256 "$1" | cut -d' ' -f1)" = "$3" ]; }
+
+mkdir -p downloads
+failed=0
+for line in "${wanted[@]}"; do
+  read -r url size sum <<<"$line"
+  name="${url##*/}"; file="downloads/$name"
+  if is_good "$file" "$size" "$sum"; then echo "ready        $name"; continue; fi
+  echo "downloading  $name ($((size / 1000000)) MB)"
+  if ! curl -fL --retry 5 --retry-delay 2 -C - --progress-bar -o "$file.part" "$url"; then
+    echo "             This one didn't download. Check your internet connection and run the same command again."
+    echo "             Address: $url"
+    failed=1; continue
+  fi
+  if is_good "$file.part" "$size" "$sum"; then
+    mv "$file.part" "$file"; echo "ready        $name"
+  else
+    rm -f "$file.part"; failed=1
+    echo "             The file arrived damaged, so I removed it. Run the same command again."
+  fi
+done
+
+echo
+if [ $failed = 1 ]; then echo "Not everything is here yet, see above."; exit 1; fi
+echo "Everything is in $here/downloads"

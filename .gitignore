@@ -1,0 +1,10 @@
+# what the scripts download and build
+/downloads/
+/ready/
+/apps/
+/work/
+__pycache__/
+.DS_Store
+*.ipa
+*.img
+*.ipsw

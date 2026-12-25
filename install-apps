@@ -1,0 +1,146 @@
+#!/bin/bash
+# Installs every app (.ipa file) of a folder on the iPod nano over USB, and updates the ones that are there in another version.
+#
+#   ./install-apps ~/Downloads/MyGames
+#
+# First boot iPhone OS 3 or iOS 6 on the iPod, wait for the Home Screen, then plug it in. Each iOS version keeps its own apps.
+# Without a folder it takes the "apps" folder next to this script. With --dry-run it only shows what it would do.
+set -uo pipefail
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+APPS="$(cd "$(dirname "$0")" && pwd)/apps"
+DRY=0
+for arg in "$@"; do
+  case "$arg" in --dry-run) DRY=1 ;; *) APPS="${arg%/}" ;; esac
+done
+WAIT="${NANO_WAIT:-60}"
+# iOS on the nano can save about 1 GB between two starts, and running out can damage its image, so
+# one run stops at this many MB (packed file plus unpacked app).
+ROOM=750
+die() { printf '\n%s\n' "$*" >&2; exit 1; }
+
+shopt -s nullglob
+ipas=("$APPS"/*.ipa)
+[ ${#ipas[@]} -gt 0 ] || die "There are no .ipa files in $APPS
+Give me the folder with your apps, for example: ./install-apps ~/Downloads/MyGames"
+
+if ! command -v ideviceinstaller >/dev/null; then
+  command -v brew >/dev/null || die "This needs Homebrew (https://brew.sh) to get ideviceinstaller."
+  echo "Installing ideviceinstaller (first run only)..."
+  brew install ideviceinstaller || die "Could not install ideviceinstaller."
+fi
+
+# Only ever pick the nano, never an iPhone or iPad that happens to be plugged in too.
+info() { ideviceinfo -s -u "$1" -k "$2" 2>/dev/null; }
+find_nano() {
+  local want u
+  for want in "DeviceName=iPod nano" "HardwareModel=N72AP"; do
+    for u in $(idevice_id -l 2>/dev/null | sort -u); do
+      [ "$(info "$u" "${want%%=*}")" = "${want#*=}" ] && { echo "$u"; return 0; }
+    done
+  done
+  return 1
+}
+
+NANO=""; end=$((SECONDS + WAIT)); told=0
+until NANO="$(find_nano)"; do
+  [ $SECONDS -lt $end ] || break
+  [ $told = 1 ] || { echo "Looking for the iPod nano (up to $WAIT seconds)..."; told=1; }
+  sleep 2
+done
+if [ -z "$NANO" ]; then
+  disk=(/Volumes/*/iPod_Control)
+  [ ${#disk[@]} -gt 0 ] && die "The iPod is connected as a disk. Eject it, boot iPhone OS 3 or iOS 6 from the iOS app on the nano, then run this again."
+  die "No iPod nano running iOS found. Plug it in, boot iPhone OS 3 or iOS 6, wait for the Home Screen, then run this again.
+(iOS 10 has no USB app install in this port.)"
+fi
+
+IOS="$(info "$NANO" ProductVersion)"
+echo "Found the iPod nano, running iOS $IOS."
+idevicepair -u "$NANO" validate >/dev/null 2>&1 || idevicepair -u "$NANO" pair >/dev/null 2>&1 ||
+  die "The iPod would not pair with this Mac. Unlock it, unplug it, plug it back in and run this again."
+
+# One "bundle id|version" line per app on the nano. $1: system or user.
+apps_on() { ideviceinstaller -u "$NANO" list "--$1" 2>/dev/null | sed -nE 's/^([^,]+), "?([^",]*)"?, .*$/\1|\2/p'; }
+# Prints "v<version>" if bundle id $1 is in list $2, nothing if it is not.
+version_in() { awk -F'|' -v id="$1" '$1 == id { print "v" $2; exit }' <<<"$2"; }
+builtin="$(apps_on system)"; added="$(apps_on user)"
+[ -n "$builtin" ] || die "Could not read the app list from the iPod. Unplug it, plug it back in and run this again."
+
+# Prints five tab-separated fields: bundle id, name, version, why the nano can't run it ("-" if it can),
+# and how many MB installing it writes.
+inspect() {
+  /usr/bin/python3 -I - "$1" "$IOS" <<'PY'
+import os, plistlib, re, struct, sys, zipfile
+def out(*a): print("\t".join(re.sub(r"[\t\r\n]", " ", str(x)) or "-" for x in a)); sys.exit()
+path, ios = sys.argv[1:3]
+ver = lambda s: [int(n) for n in re.findall(r"\d+", s)] or [0]
+try:
+    z = zipfile.ZipFile(path)
+    app = next(m[1] for m in (re.match(r"(Payload/[^/]+\.app/)Info\.plist$", n) for n in z.namelist()) if m)
+    p = plistlib.loads(z.read(app + "Info.plist"))
+    bid, exe = p["CFBundleIdentifier"], z.read(app + p["CFBundleExecutable"])
+    name, need = p.get("CFBundleDisplayName") or p.get("CFBundleName") or bid, str(p.get("MinimumOSVersion", "0"))
+    version = p.get("CFBundleShortVersionString") or ""
+    at = [0]
+    if exe[:4] == b"\xca\xfe\xba\xbe":
+        at = [struct.unpack_from(">5I", exe, 8 + 20 * i)[2] for i in range(struct.unpack_from(">I", exe, 4)[0])]
+    # The slice the nano would load: 32-bit ARM, armv7 or older, newest first.
+    heads = [(struct.unpack_from("<3I", exe, o), o) for o in at]
+    best = max(((h[2] & 0xffffff, o) for h, o in heads if h[0] == 0xfeedface and h[1] == 12 and h[2] & 0xffffff <= 9), default=None)
+    why = "-"
+    if not best:
+        why = "built for newer processors than the nano's"
+    else:
+        cmd_at = best[1] + 28
+        for _ in range(struct.unpack_from("<I", exe, best[1] + 16)[0]):
+            cmd, size = struct.unpack_from("<2I", exe, cmd_at)
+            if cmd == 0x21 and struct.unpack_from("<I", exe, cmd_at + 16)[0]: why = "still has App Store encryption"
+            cmd_at += size
+        if why == "-" and ver(need) > ver(ios): why = "needs iOS %s or later" % need
+except Exception:
+    out("-", "-", "-", "not a readable iOS app file", 0)
+out(bid, name, version, why, (os.path.getsize(path) + sum(i.file_size for i in z.infolist())) // 1000000 + 1)
+PY
+}
+
+ok=0; updated=0; skipped=0; failed=0; later=0; wrote=0
+for ipa in "${ipas[@]}"; do
+  bid=""; name=""; ver=""; why=""; mb=0
+  IFS=$'\t' read -r bid name ver why mb < <(inspect "$ipa")
+  [ "${name:--}" = "-" ] && name="$(basename "$ipa")"
+  if [ -z "$bid" ] || [ "$why" != "-" ]; then
+    echo "  skipped     $name: ${why:-could not be read}"; skipped=$((skipped + 1)); continue
+  fi
+  was="$(version_in "$bid" "$added")"
+  if [ -n "$(version_in "$bid" "$builtin")" ] || [ "$was" = "v$ver" ] || [ "$was" = v ] || { [ -n "$was" ] && [ "$ver" = "-" ]; }; then
+    echo "  already on  $name"; skipped=$((skipped + 1)); continue
+  fi
+  if [ "$mb" -gt $ROOM ]; then
+    echo "  skipped     $name: needs $mb MB, more than iOS on the nano can save at once"; skipped=$((skipped + 1)); continue
+  fi
+  if [ $((wrote + mb)) -gt $ROOM ]; then echo "  for later   $name"; later=$((later + 1)); continue; fi
+  wrote=$((wrote + mb))
+  if [ -n "$was" ]; then verb=upgrade; doing="updating  "; did="updated   "; else verb=install; doing=installing; did="installed "; fi
+  if [ $DRY = 1 ]; then echo "  would $([ $verb = upgrade ] && echo "update" || echo "add   ") $name"; continue; fi
+  echo "  $doing  $name..."
+  log="$(ideviceinstaller -u "$NANO" $verb "$ipa" 2>&1)"
+  # The iPod's own app list decides whether it worked, not the tool's exit code.
+  got=0
+  for _ in 1 2 3; do
+    now="$(version_in "$bid" "$(apps_on user)")"
+    [ -n "$now" ] && [ "$now" != "$was" ] && { got=1; break; }
+    sleep 1
+  done
+  if [ $got = 1 ]; then
+    echo "  $did  $name"; if [ $verb = upgrade ]; then updated=$((updated + 1)); else ok=$((ok + 1)); fi
+  else
+    echo "  FAILED      $name"; failed=$((failed + 1))
+    printf '%s\n' "$log" | grep -iE 'error|fail|could not|unable' | grep -viE 'iTunesMetadata|sinf' | tail -3 | sed 's/^/              /'
+  fi
+done
+
+[ $later -gt 0 ] && echo "$later left for later: iOS on the nano can save only about 1 GB before it needs a restart.
+Hold Home + Power, boot iOS again from the iOS app, then run the same command again for the rest."
+[ $DRY = 1 ] && { echo "Dry run: nothing was installed."; exit 0; }
+echo "Done: $ok installed, $([ $updated -gt 0 ] && echo "$updated updated, ")$skipped skipped, $failed failed."
+[ $failed = 0 ]

@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Repairs three bugs in the iOS kernel of release 1.0.2 (74 bytes change).
+
+    ./kernel/repair-kernel
+
+Reads downloads/xnu_ios.bin and writes downloads/xnu_ios.repaired.bin. The original stays as it is.
+iPhone OS 1 needs this kernel. iPhone OS 2 and 3 work with either one.
+
+The kernel is a Mach-O file that starts at 0x470 in xnu_ios.bin and runs at 0x80001000. All code below is
+ARM Thumb-2, written as 16-bit words.
+"""
+import hashlib
+import re
+import struct
+import sys
+from pathlib import Path
+
+START, ADDRESS = 0x470, 0x80001000
+ORIGINAL = "97902486163ae2fb88eb49ef257b6d999a0901efe2162682be2062302782cc99"
+REPAIRED = "6fc6d2af9e3299105a4096a9b6bf268e65f15e3c055c24cbb706ccbe9a2611e0"
+NOP = b"\x00\xbf"
+
+
+def address(offset):
+    return offset - START + ADDRESS
+
+
+def offset(addr):
+    return addr - ADDRESS + START
+
+
+def words(*values):
+    return struct.pack(f"<{len(values)}H", *values)
+
+
+def call(source, target):
+    """A "bl" instruction at source that calls target."""
+    distance = target - (source + 4)
+    sign, i1, i2 = distance >> 24 & 1, distance >> 23 & 1, distance >> 22 & 1
+    return words(0xF000 | sign << 10 | distance >> 12 & 0x3FF,
+                 0xD000 | (1 - (i1 ^ sign)) << 13 | (1 - (i2 ^ sign)) << 11 | distance >> 1 & 0x7FF)
+
+
+def called(kernel, at):
+    """The address that the "bl" at this file offset calls."""
+    first, second = struct.unpack_from("<HH", kernel, at)
+    sign, j1, j2 = first >> 10 & 1, second >> 13 & 1, second >> 11 & 1
+    distance = (first & 0x3FF) << 12 | (second & 0x7FF) << 1 | (1 - (j1 ^ sign)) << 23 | (1 - (j2 ^ sign)) << 22 | sign << 24
+    return address(at) + 4 + (distance - (1 << 25) if sign else distance)
+
+
+def restart_interrupted_calls(kernel):
+    """The whole system stopped ("restarting syscall") when a signal interrupted a system call that has to run again.
+
+    Both places that stop the kernel now call a small new function instead. It moves the program counter back to the
+    "svc" instruction, so the call runs again. The function sits where the text of the stop message was.
+    """
+    def half(at):
+        return struct.unpack_from("<H", kernel, at)[0]
+
+    def constant(at):                       # movw/movt: which half, register, value
+        a, b = half(at), half(at + 2)
+        kind = {0xF240: "low", 0xF2C0: "high"}.get(a & 0xFBF0)
+        return kind, b >> 8 & 15, (a & 15) << 12 | (a >> 10 & 1) << 11 | (b >> 12 & 7) << 8 | b & 255
+
+    message = rb'"unix_syscall: restarting syscall\\n"@[^\0]*\0'
+    texts = {address(m.start()): len(m[0]) for m in re.finditer(message, bytes(kernel))}
+    assert len(texts) == 2
+
+    places = []
+    for at in range(offset(0x80002000), offset(0x80400000), 2):
+        if half(at) & 0xFBF0 == 0xF240 and half(at + 4) & 0xFBF0 == 0xF2C0 and half(at + 8) == 0x4478:
+            low, high = constant(at), constant(at + 4)
+            if low[1] == high[1] == 0 and (high[2] << 16 | low[2]) + address(at + 8) + 4 & 0xFFFFFFFF in texts:
+                places.append(at)
+    assert len(places) == 2
+
+    new_function = words(
+        0x6BC8,             # ldr   r0, [r1, #60]        program counter of the program
+        0x6C0A,             # ldr   r2, [r1, #64]        its processor state
+        0x3804,             # subs  r0, #4               back to the svc instruction (4 bytes in ARM code)
+        0x0693,             # lsls  r3, r2, #26          is it Thumb code?
+        0xBF48, 0x3002,     # it mi; addmi r0, #2        then the instruction is only 2 bytes long
+        0x63C8,             # str   r0, [r1, #60]
+        0xF022, 0x5200,     # bic   r2, r2, #0x20000000  clear "the call failed"
+        0x640A,             # str   r2, [r1, #64]
+        0x4770)             # bx    lr
+    function_at = (min(texts) + 3) & ~3
+    assert len(new_function) < texts[min(texts)] - 4
+
+    for at in places:
+        # where this function keeps the program's saved state: the last "ldr rX, [sp, #n]" that is followed by a use of it
+        slot = None
+        for back in range(at - 2, at - 400, -2):
+            if half(back) & 0xF800 == 0x9800:
+                register = half(back) >> 8 & 7
+                if half(back + 2) & 0xFFC0 in (0x6C00, 0x6B00) and half(back + 2) >> 3 & 7 == register:
+                    slot = half(back) & 255
+                    break
+        assert slot is not None
+        kernel[at:at + 14] = words(0x9900 | slot) + call(address(at + 2), function_at) + NOP * 4
+    kernel[offset(function_at):offset(function_at) + len(new_function)] = new_function
+
+
+def return_from_signals(kernel):
+    """Apps that start other programs failed (Terminal, BossPrefs).
+
+    The kernel marked a system call as failed for every result that isn't 0, also for the internal -2 with which a
+    program comes back from a signal. So a successful "fork" looked like "error 24". Now only real errors (above 0) count.
+    """
+    old = bytes.fromhex("5a9820b15f99086c40f0005008645a9810f1010f07d15f99")
+    assert kernel.count(old) == 1
+    at = kernel.index(old)
+    assert kernel[at + 28:at + 38] == NOP * 4 + b"\x46\xe0"
+    restart = called(kernel, at + 24)
+    end = address(at + 36) + 4 + 0x46 * 2
+
+    new = words(0x985A,             # ldr  r0, [sp, #360]        the result
+                0x995F,             # ldr  r1, [sp, #380]        the program's saved state
+                0x2800, 0xDD05,     # cmp  r0, #0; ble +10       no error: go on below
+                0x6C0A,             # ldr  r2, [r1, #64]
+                0xF042, 0x5200,     # orr  r2, r2, #0x20000000   "the call failed"
+                0x640A,             # str  r2, [r1, #64]
+                0xE009, 0xBF00,     # b    end
+                0xF110, 0x0F01,     # cmn  r0, #1                has to run again?
+                0xD105)             # bne  end
+    new += call(address(at + len(new)), restart)
+    new += words(0xE000 | (end - address(at + len(new)) - 4) >> 1 & 0x7FF) + NOP * 3
+    assert len(new) == 38
+    kernel[at:at + 38] = new
+
+
+def picture_formats(kernel):
+    """Games with 16-bit pictures had wrong colours in iPhone OS 1: the numbers of two picture formats were swapped."""
+    old = words(0xF5B0, 0x4F00, 0xD102, 0x2007, 0x9001, 0xE00D,     # 0x8000 -> format 7
+                0x9800, 0xF5B0, 0x4F80, 0xD102, 0x2008, 0x9001, 0xE006)     # 0x4000 -> format 8
+    assert kernel.count(old) == 1
+    at = kernel.index(old)
+    kernel[at + 6], kernel[at + 20] = 8, 7
+
+
+def main():
+    downloads = Path(__file__).resolve().parent.parent / "downloads"
+    source = Path(sys.argv[1]) if len(sys.argv) > 1 else downloads / "xnu_ios.bin"
+    target = Path(sys.argv[2]) if len(sys.argv) > 2 else downloads / "xnu_ios.repaired.bin"
+    if not source.exists():
+        raise SystemExit("xnu_ios.bin is missing. Run ./download first.")
+    kernel = bytearray(source.read_bytes())
+    found = hashlib.sha256(kernel).hexdigest()
+    if found == REPAIRED:
+        raise SystemExit("This kernel is already repaired.")
+    if found != ORIGINAL:
+        raise SystemExit("This is not the kernel of release 1.0.2, so nothing was changed.\n"
+                         "A newer release may not need this repair any more.")
+    restart_interrupted_calls(kernel)
+    return_from_signals(kernel)
+    picture_formats(kernel)
+    assert hashlib.sha256(kernel).hexdigest() == REPAIRED, "The result is not the tested kernel, nothing was written."
+    target.write_bytes(kernel)
+    print(f"Repaired kernel: {target}")
+
+
+if __name__ == "__main__":
+    main()

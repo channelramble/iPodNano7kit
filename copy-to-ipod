@@ -1,0 +1,224 @@
+#!/usr/bin/env python3
+"""Copies NanoApps, the iOS kernel and the iOS versions you name to the iPod.
+
+    ./copy-to-ipod ios2 ios3              versions you got with ./download
+    ./copy-to-ipod "ready/iOS 2.img"      an image you made yourself
+
+Plug the iPod in first, so that it shows up in Finder as a disk.
+An iOS version that is already on the iPod is left alone, because everything you did in it is saved
+in that file. Add --replace if you want it overwritten. Add --check to read everything back from the
+iPod afterwards and compare it (takes a few minutes more).
+"""
+import fcntl
+import os
+import shutil
+import sys
+import time
+import zipfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+DOWNLOADS = HERE / "downloads"
+ZIPS = {"ios2": "iOS_2.zip", "ios3": "iOS_3.zip", "ios4": "iOS_4.zip",
+        "ios4.3.5": "iOS_4_3_5.zip", "ios5": "iOS_5.zip", "ios6": "iOS_6.zip"}
+BLOCK = 4 << 20
+ROOM_TO_SAVE = 1 << 30          # iOS saves into the free space of the iPod, 1 GB at most
+BIGGEST_FILE = (4 << 30) - 1    # limit of the FAT32 format most iPods use
+F_NOCACHE = 48                  # macOS: write to and read from the iPod itself, not the Mac's memory
+
+
+def stop(text):
+    raise SystemExit("\n" + text)
+
+
+def find_ipod():
+    if os.environ.get("IPOD"):
+        disk = Path(os.environ["IPOD"])
+        return disk if disk.is_dir() else stop(f"There is no disk at {disk}.")
+    found = [d for d in Path("/Volumes").iterdir() if (d / "iPod_Control").is_dir()]
+    if not found:
+        stop("I can't find the iPod. Plug it in and wait until it shows up in Finder as a disk.\n"
+             "If iOS is running on it, hold Home + Power until it restarts, and press Volume Up when the\n"
+             "Apple logo appears.")
+    if len(found) > 1:
+        names = "\n".join(f'  IPOD="{d}" ./copy-to-ipod ...' for d in found)
+        stop("There is more than one iPod. Say which one by starting the command like this:\n" + names)
+    return found[0]
+
+
+class Image:
+    """One iOS or watchOS image: a plain .img file, or the .img inside a downloaded .zip."""
+
+    def __init__(self, source):
+        self.source = source
+        if source.suffix.lower() == ".zip":
+            with zipfile.ZipFile(source) as z:
+                inside = [i for i in z.infolist() if i.filename.endswith(".img") and "/" not in i.filename]
+                if len(inside) != 1:
+                    stop(f"{source.name} is not one of the iOS downloads.")
+                self.member, self.name, self.size = inside[0].filename, inside[0].filename, inside[0].file_size
+        else:
+            self.member, self.name, self.size = None, source.name, source.stat().st_size
+
+    def open(self):
+        if self.member:
+            return zipfile.ZipFile(self.source).open(self.member)
+        return open(self.source, "rb", buffering=0)
+
+
+def drop_leftover(path):
+    """macOS puts a "._name" file next to what it copies to such a disk. The iPod has no use for it."""
+    twin = path.with_name("._" + path.name)
+    if twin.exists():
+        twin.unlink()
+
+
+def show(name, done, size, start):
+    seconds = time.time() - start
+    left = seconds * (size - done) / done if done else 0
+    text = f"{left / 60:.0f} min left" if left >= 60 else "less than a minute left"
+    print(f"\r  {name:<18} {done * 100 // size:3d}%  {text}          ", end="", flush=True)
+
+
+def write(image, folder):
+    target, part = folder / image.name, folder / (image.name + ".part")
+    start, done = time.time(), 0
+    with image.open() as source, open(part, "wb", buffering=0) as out:
+        fcntl.fcntl(out.fileno(), F_NOCACHE, 1)
+        while True:
+            data = source.read(BLOCK)
+            if not data:
+                break
+            out.write(data)
+            done += len(data)
+            show(image.name, done, image.size, start)
+        os.fsync(out.fileno())
+    if done != image.size or part.stat().st_size != image.size:
+        stop(f"{image.name} was not copied completely. Run the same command again.")
+    os.replace(part, target)
+    drop_leftover(part)
+    drop_leftover(target)
+    print(f"\r  {image.name:<18} copied in {max(1, round((time.time() - start) / 60))} min          ")
+
+
+def compare(image, folder):
+    start, done = time.time(), 0
+    with image.open() as source, open(folder / image.name, "rb", buffering=0) as copy:
+        fcntl.fcntl(copy.fileno(), F_NOCACHE, 1)
+        while True:
+            data = source.read(BLOCK)
+            if not data:
+                break
+            back = b""
+            while len(back) < len(data):
+                more = copy.read(len(data) - len(back))
+                if not more:
+                    break
+                back += more
+            if back != data:
+                stop(f"{image.name} on the iPod is not the same as on the Mac. Run the command again with --replace.")
+            done += len(data)
+            show("checking", done, image.size, start)
+    print(f"\r  {image.name:<18} checked, it is the same          ")
+
+
+def copy_nanoapps(ipod):
+    """The four folders of NanoApps. Your own notes, contacts and so on (the Data folder) are never overwritten."""
+    archive = DOWNLOADS / "NanoApps-disk.zip"
+    if not archive.exists():
+        if (ipod / "Apps" / "iOS.nanoapp").is_dir():
+            return
+        stop("NanoApps-disk.zip is missing. Run ./download first.")
+    with zipfile.ZipFile(archive) as z:
+        for item in z.infolist():
+            parts = item.filename.split("/")
+            if item.is_dir() or ".." in parts or parts[0] not in ("Apps", "Data", "iOS", "Library"):
+                continue
+            target = ipod.joinpath(*parts)
+            if target.exists() and (parts[0] == "Data" or target.stat().st_size == item.file_size
+                                    and target.read_bytes() == z.read(item)):
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with z.open(item) as source, open(target, "wb") as out:
+                shutil.copyfileobj(source, out)
+            drop_leftover(target)
+    print("  NanoApps           ready")
+
+
+def copy_kernel(folder):
+    repaired, plain = DOWNLOADS / "xnu_ios.repaired.bin", DOWNLOADS / "xnu_ios.bin"
+    source, target = repaired if repaired.exists() else plain, folder / "xnu_ios.bin"
+    if not source.exists():
+        if target.exists():
+            return
+        stop("The iOS kernel (xnu_ios.bin) is missing. Run ./download first.")
+    data = source.read_bytes()
+    if not target.exists() or target.read_bytes() != data:
+        with open(target, "wb") as out:
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+        drop_leftover(target)
+    print("  iOS kernel         ready" + (" (the repaired one)" if source == repaired else ""))
+
+
+def main():
+    words = sys.argv[1:]
+    replace, check = "--replace" in words, "--check" in words
+    words = [w for w in words if w not in ("--replace", "--check")]
+    if any(w.startswith("-") for w in words):
+        print(__doc__)
+        raise SystemExit(1)
+
+    images, others = [], []
+    for word in words:
+        if word.lower() in ZIPS:
+            source = DOWNLOADS / ZIPS[word.lower()]
+            if not source.exists():
+                stop(f"{source.name} is missing. Get it with: ./download {word.lower()}")
+            images.append(Image(source))
+        elif Path(word).is_file() and Path(word).suffix.lower() in (".img", ".zip"):
+            images.append(Image(Path(word)))
+        elif Path(word).is_file() and Path(word).suffix.lower() == ".bin":
+            others.append(Path(word))       # the kernel that belongs to a watchOS image
+        else:
+            stop(f'There is no "{word}" here.\n{__doc__}')
+
+    ipod = find_ipod()
+    folder = ipod / "iOS"
+    print(f"Copying to {ipod.name}")
+    copy_nanoapps(ipod)
+    folder.mkdir(exist_ok=True)
+    copy_kernel(folder)
+    for file in others:
+        shutil.copyfile(file, folder / file.name)
+        drop_leftover(folder / file.name)
+        print(f"  {file.name:<18} ready")
+
+    for image in images:
+        there = folder / image.name
+        if image.size > BIGGEST_FILE:
+            stop(f"{image.name} is over 4 GB, the iPod's disk can't hold a file that big.")
+        if there.exists() and not replace:
+            print(f"  {image.name:<18} is already on the iPod, left as it is (--replace overwrites it)")
+            continue
+        free = shutil.disk_usage(ipod).free
+        if there.exists():
+            free += there.stat().st_size
+        if free < image.size:
+            stop(f"{image.name} needs {image.size / 1e9:.1f} GB, but only {free / 1e9:.1f} GB are free on the iPod.\n"
+                 "Remove an iOS version (the .img files in its iOS folder) or some music first.")
+        if there.exists():
+            there.unlink()                  # there is no room for the old and the new one together
+        write(image, folder)
+        if check:
+            compare(image, folder)
+
+    free = shutil.disk_usage(ipod).free
+    print(f"Done, {free / 1e9:.1f} GB free. Eject the iPod in Finder before you unplug it.")
+    if free < ROOM_TO_SAVE:
+        print("That is less than 1 GB: iOS saves into the free space, and what doesn't fit is gone after a restart.")
+
+
+if __name__ == "__main__":
+    main()
